@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to **DevRelay** are documented in this file.
+
+## [2.0.0] — 2026-11-05
+
+### Added
+- **Native Windows Desktop Application (Tauri 2)**:
+  - Native Windows desktop shell (`src-tauri/`) with automatic local backend lifecycle management, per-process WebView2 profile isolation, native Windows folder selection dialog, Windows Explorer integration, and Windows toast notifications.
+  - Production NSIS installer packaging (`npm run desktop:build`).
+- **Real AI Coding Provider Adapters (`apps/api/src/providers/`)**:
+  - **Google Antigravity CLI (`google-antigravity-cli`)** adapter with binary discovery, version & model verification (`agy models`), and headless `stream-json` execution.
+  - **OpenAI Codex CLI (`openai-codex-cli`)** adapter with binary discovery, doctor & login status checks, corrupted `config.toml` resilience (`--ignore-user-config`), and headless JSONL execution (`codex exec --json`).
+- **Local Agent Runner (`apps/api/src/runner/local-runner.ts`)**:
+  - Automatic pre-execution task context assembly (task requirements, active file claims, protected files warning, recent agent messages, and incoming handoff packages).
+  - Automatic exclusive file claiming for task target files prior to spawning CLI agents.
+  - Live `stdout`, `stderr`, structured JSON, system lifecycle, and coordination event streaming over Server-Sent Events (SSE).
+  - Before/after workspace directory snapshotting to verify modified, created, and deleted files.
+  - Process-tree cancellation (`taskkill /PID <pid> /T /F`) and configurable execution timeouts.
+- **13-Tool Model Context Protocol (MCP) Server (`apps/api/src/mcp/mcp-server.ts`)**:
+  - JSON-RPC 2.0 MCP server (`protocolVersion: 2025-03-26`) supporting both Streamable HTTP (`POST /api/mcp`) and Stdio (`npm run mcp:stdio`) transports.
+  - 13 coordination tools with real-time audit logging (`mcp_audit_logs`) and 1-click CLI registration for Antigravity and Codex.
+- **Complete Desktop UI/UX Redesign (`apps/web/`)**:
+  - Developer-grade dark-first interface with light theme support across Overview, Projects, Task Board, Agents, Executions, Coordination Hub, Providers, Runner & MCP, and Settings.
+  - Root and route-level React Error Boundaries (`ErrorBoundary.tsx`) with diagnostic copy and recovery actions.
+  - Offline backend connection resilience with automatic reconnection polling and status banner.
+
+### Security
+- Added `validateWorkspaceDirectory()` with symlink canonicalization (`fs.realpathSync`) and protection against targeting root drives or OS system directories.
+- Enforced strict workspace isolation and agent identity binding in `DevRelayMcpServer.executeTool()`.
+- Restricted local desktop bootstrap (`/api/auth/desktop-bootstrap`) and unauthenticated local MCP HTTP requests to loopback addresses (`127.0.0.1` / `::1`).
+- Stripped internal server secrets (`SESSION_SECRET`) from spawned CLI child process environments.
+- Expanded secret redaction across logs, error responses, MCP audit logs, and execution output streams.
+
+---
+
+## [1.0.0] — 2026-11-01
+
+### Added
+- Initial full-stack multi-agent coordination platform with Express REST API, SQLite WAL persistence, Server-Sent Events (SSE), React 19 web interface, and `@devrelay/agent-client` TypeScript SDK.
+- Atomic exclusive file claims (`BEGIN IMMEDIATE` transactions and `idx_file_claims_active_unique` partial unique index).
+- Task state machine, task dependencies, agent heartbeats, direct/broadcast messaging, and versioned context handoffs.
