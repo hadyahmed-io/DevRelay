@@ -1,0 +1,146 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-app: #0B0D12;
+    --bg-chrome: #0F1219;
+    --bg-surface: #131721;
+    --bg-elevated: #181D29;
+    --border-hairline: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.13);
+    --text-primary: #F3F5F8;
+    --text-secondary: #9BA3B4;
+    --text-muted: #687185;
+    --accent-primary: #5E6AD2;
+  }
+
+  :root[data-theme='light'] {
+    --bg-app: #F6F8FA;
+    --bg-chrome: #FFFFFF;
+    --bg-surface: #FFFFFF;
+    --bg-elevated: #F1F4F8;
+    --border-hairline: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --text-primary: #0F172A;
+    --text-secondary: #475569;
+    --text-muted: #64748B;
+    --accent-primary: #4E5AC0;
+  }
+
+  html {
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    @apply font-sans antialiased selection:bg-indigo-500/30 selection:text-indigo-100;
+  }
+
+  /* Tabular numerals for telemetry, timestamps, PIDs, durations, and counters */
+  .tabular-nums,
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Light theme surface & text adaptations */
+  :root[data-theme='light'] body {
+    background-color: #F6F8FA;
+    color: #0F172A;
+  }
+
+  :root[data-theme='light'] .bg-midnight-950 {
+    background-color: #F6F8FA !important;
+  }
+
+  :root[data-theme='light'] .bg-midnight-950\/90,
+  :root[data-theme='light'] .bg-midnight-950\/80,
+  :root[data-theme='light'] .bg-midnight-950\/60 {
+    background-color: rgba(246, 248, 250, 0.94) !important;
+  }
+
+  :root[data-theme='light'] .bg-midnight-900,
+  :root[data-theme='light'] .bg-midnight-900\/90,
+  :root[data-theme='light'] .bg-midnight-900\/80,
+  :root[data-theme='light'] .bg-midnight-900\/60 {
+    background-color: #FFFFFF !important;
+  }
+
+  :root[data-theme='light'] .bg-midnight-850,
+  :root[data-theme='light'] .bg-midnight-800 {
+    background-color: #F1F4F8 !important;
+  }
+
+  :root[data-theme='light'] .border-slate-800,
+  :root[data-theme='light'] .border-slate-800\/90,
+  :root[data-theme='light'] .border-slate-800\/80,
+  :root[data-theme='light'] .border-slate-800\/70,
+  :root[data-theme='light'] .border-slate-700 {
+    border-color: #E2E8F0 !important;
+  }
+
+  :root[data-theme='light'] .text-white,
+  :root[data-theme='light'] .text-slate-100,
+  :root[data-theme='light'] .text-slate-200 {
+    color: #0F172A !important;
+  }
+
+  :root[data-theme='light'] .text-slate-300,
+  :root[data-theme='light'] .text-slate-400 {
+    color: #475569 !important;
+  }
+
+  /* Preserve dark terminal console inside light mode for high-contrast CLI output */
+  :root[data-theme='light'] .terminal-viewport {
+    background-color: #0B0D12 !important;
+    color: #E2E8F0 !important;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 3px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.38);
+  }
+}
+
+@layer components {
+  .dr-surface {
+    @apply rounded-lg bg-midnight-900 border border-slate-800/80 shadow-surface;
+  }
+
+  .dr-surface-interactive {
+    @apply rounded-lg bg-midnight-900 border border-slate-800/80 shadow-surface transition-colors hover:border-slate-700/90;
+  }
+
+  .dr-subpanel {
+    @apply rounded-md bg-midnight-950/90 border border-slate-800/75;
+  }
+
+  .dr-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-[#5E6AD2] hover:bg-[#6B77E0] active:bg-[#4E5AC0] text-white text-xs font-medium shadow-sm transition-colors disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .dr-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-midnight-850 hover:bg-midnight-800 border border-slate-700/80 text-slate-200 text-xs font-medium transition-colors disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .dr-input {
+    @apply bg-midnight-950 border border-slate-800 rounded-md px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#5E6AD2] transition-colors;
+  }
+}
