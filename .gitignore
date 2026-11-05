@@ -1,0 +1,59 @@
+# Dependencies
+node_modules/
+jspm_packages/
+
+# Build outputs & TypeScript caches
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Tauri & Rust build artifacts
+src-tauri/target/
+**/*.rs.bk
+
+# SQLite databases, WAL journals & backups
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.bak
+database/*.db*
+apps/api/database/
+
+# Environment & local configuration
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+.env.*
+!.env.example
+
+# Temporary WebView2, CDP, and test profiles
+.tmp*
+.webview2*
+devrelay-wv2-*
+
+# Logs & test coverage
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+coverage/
+.nyc_output/
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
