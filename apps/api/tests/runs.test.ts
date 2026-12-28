@@ -103,6 +103,19 @@ describe('Runs', () => {
     expect((await task(taskId)).status).toBe('Ready');
   });
 
+  it('does not call a task finished when Codex only talked about it', async () => {
+    const taskId = await addTask();
+    const talked = await finished((await start({ taskId, providerId: 'openai-codex-cli', customPrompt: 'FAKE:idle' })).body.execution.id);
+    expect(talked.execution).toMatchObject({ status: 'failed', exitCode: 0, resultSummary: 'READY تم ✓' });
+    expect(talked.execution.errorMessage).toContain('the task was not done');
+    expect(talked.execution.promptContext).toContain('request escalated permissions');
+    const worked = await finished((await start({ taskId, providerId: 'openai-codex-cli' })).body.execution.id);
+    expect(worked.execution.status).toBe('completed');
+    const asked = await finished((await start({ taskId, providerId: 'openai-codex-cli', customPrompt: 'FAKE:idle', permissions: { mode: 'plan' } })).body.execution.id);
+    expect(asked.execution.status).toBe('completed');
+    expect(asked.execution.promptContext).not.toContain('request escalated permissions');
+  });
+
   it('lets Codex review its own commands, because nobody can answer during a run', async () => {
     const allowed = await start({ providerId: 'openai-codex-cli', permissions: { mode: 'auto' } });
     expect((await finished(allowed.body.execution.id)).execution.args.join(' ')).toContain('--sandbox workspace-write --approvals-reviewer auto-review');

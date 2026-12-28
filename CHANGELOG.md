@@ -4,6 +4,12 @@ All notable changes to **DevRelay** are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.4] - 2026-12-28
+
+### Fixed
+- Codex sometimes gave up on a task because its sandbox looked read-only. It is now told to ask for permission first.
+- A task that Codex only talked about, without running a command or changing a file, is shown as failed instead of finished.
+
 ## [2.1.3] - 2026-12-28
 
 ### Changed

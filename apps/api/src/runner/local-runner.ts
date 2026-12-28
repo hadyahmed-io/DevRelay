@@ -812,8 +812,11 @@ export class LocalAgentRunner {
         const filesModified = before && !readOnly ? diffSnapshots(before, await snapshotFolder(folder)) : [];
         // These CLIs report success even when they were refused everything they tried.
         const refused = !readOnly && output.denied.size > 0 && !output.worked && filesModified.length === 0;
+        // Codex reports each command it runs, so a task without any was only talked about.
+        const idle =
+          input.providerId === 'openai-codex-cli' && Boolean(task) && !readOnly && !refused && !output.worked && filesModified.length === 0;
         const status: ExecutionStatus =
-          run.stopReason ?? (launchError || exitCode !== 0 || refused ? 'failed' : 'completed');
+          run.stopReason ?? (launchError || exitCode !== 0 || refused || idle ? 'failed' : 'completed');
         const errorMessage =
           status === 'completed'
             ? null
@@ -821,7 +824,7 @@ export class LocalAgentRunner {
               ? 'Stopped before it finished.'
               : status === 'timed_out'
                 ? `Stopped after the time limit of ${input.permissions.timeoutSeconds} seconds.`
-                : launchError || (exitCode === 0 && refused ? refusedMessage(output.denied, input.permissions.mode) : '') || output.lastError || lastLine(output.stderr) || `The CLI exited with code ${exitCode}.`;
+                : launchError || (exitCode === 0 && refused ? refusedMessage(output.denied, input.permissions.mode) : '') || output.lastError || (exitCode === 0 && idle ? IDLE_MESSAGE : '') || lastLine(output.stderr) || `The CLI exited with code ${exitCode}.`;
         const summary =
           output.reply || (status === 'completed' ? lastLine(output.stdout) || 'Finished without a summary.' : errorMessage!);
 
@@ -946,7 +949,7 @@ export class LocalAgentRunner {
         customPrompt: input.customPrompt,
         claimedFilesByAgent: claimed,
         deniedLockedFiles: denied,
-      });
+      }) + (input.providerId === 'openai-codex-cli' && !readOnly ? CODEX_PERMISSIONS : '');
       const built = this.providerRegistry.buildExecutionCommand({
         providerId: input.providerId,
         executable,
@@ -1191,6 +1194,15 @@ const RUN_OUTCOME: Partial<Record<ExecutionStatus, string>> = {
   cancelled: 'stopped',
   timed_out: 'ran out of time',
 };
+
+// On Windows, Codex is told its sandbox is read-only and sometimes gives up without asking for more.
+const CODEX_PERMISSIONS = `
+
+## Permissions
+You may change files and run commands. The sandbox may describe the filesystem as read-only. That is only the starting state: request escalated permissions for the command that writes, and an automatic reviewer answers at once. Do not give up before you have made that request.`;
+
+const IDLE_MESSAGE =
+  'Codex ended without running a command or changing a file, so the task was not done. Its reply is under Result. Run it again, or choose "Only read and answer" if you only want an answer.';
 
 function refusedMessage(denied: Set<string>, mode: ExecutionPermissions['mode']): string {
   const what = [...denied].map((action) => (action === 'command' ? 'run a command' : `use "${action}"`)).join(' and ');

@@ -1,6 +1,6 @@
 {
   "name": "devrelay",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "private": true,
   "license": "MIT",
   "description": "DevRelay: a local control room for several AI coding agents working on the same code",

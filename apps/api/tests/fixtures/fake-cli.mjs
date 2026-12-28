@@ -19,6 +19,7 @@ else {
 
   if (prompt.includes('FAKE:env')) fs.writeFileSync('env.json', JSON.stringify(process.env));
   if (prompt.includes('FAKE:write')) fs.writeFileSync('made.txt', 'made by the fake CLI');
+  if (codex && !/FAKE:(idle|denied)/.test(prompt)) say({ type: 'item.completed', item: { type: 'command_execution', command: 'look', exit_code: 0, status: 'completed' } });
   if (prompt.includes('FAKE:flood')) for (let i = 0; i < 6000; i += 1) console.log(`line ${i}`);
   if (prompt.includes('FAKE:mcp')) {
     await fetch(`${process.env.DEVRELAY_API_URL}/api/mcp`, {
