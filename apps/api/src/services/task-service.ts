@@ -1,5 +1,5 @@
 import { AppDatabase } from '../db/database';
-import { TaskDTO, TaskRepository } from '../repositories/task-repository';
+import { TaskDTO, TaskRepository, TaskRow } from '../repositories/task-repository';
 import { ProjectRepository } from '../repositories/project-repository';
 import { AgentRepository } from '../repositories/agent-repository';
 import { FileClaimRepository, mapFileClaimRow } from '../repositories/file-claim-repository';
@@ -8,7 +8,7 @@ import {
   mapActivityEventRow,
   mapHandoffRow,
 } from '../repositories/coordination-repository';
-import { WorkspaceService } from './workspace-service';
+import { assertNoActiveRuns, WorkspaceService } from './workspace-service';
 import { ActivityService } from './activity-service';
 import {
   isValidTaskStatusTransition,
@@ -16,6 +16,7 @@ import {
   TaskStatus,
   VALID_TASK_STATUS_TRANSITIONS,
 } from '../validation/schemas';
+import { FileClaimService } from './file-claim-service';
 import { AppError } from '../utils/errors';
 import { newId } from '../utils/crypto';
 
@@ -27,6 +28,7 @@ export class TaskService {
   private readonly coordRepo: CoordinationRepository;
   private readonly workspaceService: WorkspaceService;
   private readonly activityService: ActivityService;
+  private readonly fileClaims: FileClaimService;
 
   constructor(private readonly db: AppDatabase) {
     this.taskRepo = new TaskRepository(db);
@@ -36,6 +38,85 @@ export class TaskService {
     this.coordRepo = new CoordinationRepository(db);
     this.workspaceService = new WorkspaceService(db);
     this.activityService = new ActivityService(db);
+    this.fileClaims = new FileClaimService(db);
+  }
+
+  /** Checks that every dependency exists and that none of them waits, directly or not, on this task. */
+  private resolveDependencies(workspaceId: string, taskId: string, ids: string[]) {
+    const unique = [...new Set(ids)];
+    for (const id of unique) {
+      if (id === taskId) {
+        throw new AppError(400, 'DEPENDENCY_CYCLE', 'A task cannot depend on itself.');
+      }
+      if (!this.taskRepo.findById(workspaceId, id)) {
+        throw new AppError(404, 'NOT_FOUND', 'One of the tasks this depends on no longer exists.');
+      }
+    }
+    const seen = new Set<string>();
+    const queue = [...unique];
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const dep of this.taskRepo.getDependenciesForTask(workspaceId, id)) {
+        if (dep.depends_on_task_id === taskId) {
+          throw new AppError(400, 'DEPENDENCY_CYCLE', 'These tasks would end up waiting on each other.');
+        }
+        queue.push(dep.depends_on_task_id);
+      }
+    }
+    const createdAt = new Date().toISOString();
+    return unique.map((id) => ({ id: newId('dep'), dependsOnTaskId: id, createdAt }));
+  }
+
+  private assertCanMove(task: TaskRow, next: TaskStatus): void {
+    if (task.status === next) return;
+    if (!isValidTaskStatusTransition(task.status, next)) {
+      const allowed = VALID_TASK_STATUS_TRANSITIONS[task.status] || [];
+      throw new AppError(
+        400,
+        'INVALID_STATUS_TRANSITION',
+        `Cannot transition task status from "${task.status}" to "${next}". Allowed transitions: ${allowed.join(', ')}.`,
+        { currentStatus: task.status, requestedStatus: next, allowedTransitions: allowed }
+      );
+    }
+    this.assertDependenciesDone(task.workspace_id, task.id, next);
+  }
+
+  private assertDependenciesDone(workspaceId: string, taskId: string, next: TaskStatus): void {
+    if (next !== 'In Progress' && next !== 'In Review' && next !== 'Completed') return;
+    const waiting = this.taskRepo
+      .getDependenciesForTask(workspaceId, taskId)
+      .filter((dep) => dep.depends_on_status !== 'Completed');
+    if (waiting.length > 0) {
+      throw new AppError(
+        409,
+        'DEPENDENCIES_INCOMPLETE',
+        `This task is waiting for ${waiting.map((dep) => `"${dep.depends_on_title}"`).join(', ')}.`,
+        { waitingFor: waiting.map((dep) => dep.depends_on_task_id) }
+      );
+    }
+  }
+
+  /** Lets go of a task: ends assignments, frees the agents and releases the files held for it. */
+  private releaseTask(
+    workspaceId: string,
+    taskId: string,
+    outcome: 'completed' | 'released' | 'transferred',
+    actor: { userId?: string },
+    onlyAgentId?: string
+  ): void {
+    const nowIso = new Date().toISOString();
+    this.taskRepo.releaseAssignments(workspaceId, taskId, outcome, nowIso, onlyAgentId);
+    for (const agent of this.agentRepo.listByWorkspace(workspaceId)) {
+      if (agent.current_task_id !== taskId || (onlyAgentId && agent.id !== onlyAgentId)) continue;
+      this.agentRepo.updateAgent(workspaceId, agent.id, {
+        currentTaskId: null,
+        status: agent.status === 'Working' || agent.status === 'Blocked' ? 'Idle' : agent.status,
+        updatedAt: nowIso,
+      });
+    }
+    this.fileClaims.releaseWhere(workspaceId, { taskId, agentId: onlyAgentId }, actor);
   }
 
   public listTasks(
@@ -142,6 +223,8 @@ export class TaskService {
     const initialStatus: TaskStatus =
       input.status ?? (input.assignedAgentId ? 'Claimed' : 'Ready');
 
+    const dependencies = this.resolveDependencies(workspaceId, taskId, input.dependencyTaskIds ?? []);
+
     const createdRow = this.db.transaction(() => {
       const row = this.taskRepo.createTask({
         id: taskId,
@@ -166,16 +249,8 @@ export class TaskService {
         updated_at: nowIso,
       });
 
-      if (input.dependencyTaskIds && input.dependencyTaskIds.length > 0) {
-        const validDeps = input.dependencyTaskIds
-          .filter((depId) => depId !== taskId && Boolean(this.taskRepo.findById(workspaceId, depId)))
-          .map((depId) => ({
-            id: newId('dep'),
-            dependsOnTaskId: depId,
-            createdAt: nowIso,
-          }));
-        this.taskRepo.setDependencies(workspaceId, taskId, validDeps);
-      }
+      this.taskRepo.setDependencies(workspaceId, taskId, dependencies);
+      this.assertDependenciesDone(workspaceId, taskId, initialStatus);
 
       if (input.assignedAgentId) {
         this.taskRepo.createAssignment({
@@ -203,14 +278,27 @@ export class TaskService {
       userId: actor.userId ?? null,
       agentId: actor.agentId ?? dto.assignedAgentId ?? null,
       eventType: 'task.created',
-      title: `Created task "${dto.title}" (${dto.priority})`,
+      title: `Created "${dto.title}"`,
       description: dto.assignedAgentName
         ? `Assigned to ${dto.assignedAgentName}`
-        : `Status: ${dto.status}`,
-      metadata: { task: dto },
+        : `${dto.priority} priority`,
     });
+    this.notifyAssignee(dto);
 
     return dto;
+  }
+
+  private notifyAssignee(task: TaskDTO): void {
+    if (!task.assignedAgentId) return;
+    this.activityService.notify({
+      workspaceId: task.workspaceId,
+      recipientAgentId: task.assignedAgentId,
+      type: 'task.assigned',
+      title: `Task assigned: ${task.title}`,
+      message: task.description.slice(0, 140),
+      link: `/tasks/${task.id}`,
+      metadata: { taskId: task.id },
+    });
   }
 
   public updateTask(
@@ -242,21 +330,29 @@ export class TaskService {
       throw new AppError(404, 'NOT_FOUND', 'Task not found in workspace.');
     }
 
-    if (updates.status && updates.status !== existing.status) {
-      if (!isValidTaskStatusTransition(existing.status, updates.status)) {
-        const allowed = VALID_TASK_STATUS_TRANSITIONS[existing.status] || [];
-        throw new AppError(
-          400,
-          'INVALID_STATUS_TRANSITION',
-          `Cannot transition task status from "${existing.status}" to "${updates.status}". Allowed transitions: ${allowed.join(', ')}.`,
-          {
-            currentStatus: existing.status,
-            requestedStatus: updates.status,
-            allowedTransitions: allowed,
-          }
-        );
-      }
+    if (actor.agentId && existing.assigned_agent_id && !this.isActiveAssignee(workspaceId, taskId, actor.agentId)) {
+      throw new AppError(403, 'FORBIDDEN', 'This task belongs to another agent. Claim it first.');
     }
+
+    const reassigning =
+      updates.assignedAgentId !== undefined && updates.assignedAgentId !== existing.assigned_agent_id;
+    // Assigning or unassigning also moves a task that has not been started, unless a status was given.
+    const nextStatus: TaskStatus =
+      updates.status ??
+      (!reassigning
+        ? existing.status
+        : updates.assignedAgentId
+          ? existing.status === 'Backlog' || existing.status === 'Ready'
+            ? 'Claimed'
+            : existing.status
+          : existing.status === 'Claimed' || existing.status === 'In Progress'
+            ? 'Ready'
+            : existing.status);
+
+    const dependencies =
+      updates.dependencyTaskIds === undefined
+        ? undefined
+        : this.resolveDependencies(workspaceId, taskId, updates.dependencyTaskIds);
 
     if (updates.assignedAgentId) {
       const agent = this.agentRepo.findById(workspaceId, updates.assignedAgentId);
@@ -268,11 +364,13 @@ export class TaskService {
     const nowIso = new Date().toISOString();
 
     const updatedRow = this.db.transaction(() => {
-      if (
-        updates.assignedAgentId !== undefined &&
-        updates.assignedAgentId !== existing.assigned_agent_id
-      ) {
-        this.taskRepo.releaseActivePrimaryAssignments(workspaceId, taskId, 'released', nowIso);
+      if (dependencies) this.taskRepo.setDependencies(workspaceId, taskId, dependencies);
+      this.assertCanMove(existing, nextStatus);
+
+      if (reassigning) {
+        if (existing.assigned_agent_id) {
+          this.releaseTask(workspaceId, taskId, 'released', actor, existing.assigned_agent_id);
+        }
         if (updates.assignedAgentId) {
           this.taskRepo.createAssignment({
             id: newId('asn'),
@@ -288,22 +386,15 @@ export class TaskService {
         }
       }
 
-      if (updates.dependencyTaskIds !== undefined) {
-        const validDeps = updates.dependencyTaskIds
-          .filter((depId) => depId !== taskId && Boolean(this.taskRepo.findById(workspaceId, depId)))
-          .map((depId) => ({
-            id: newId('dep'),
-            dependsOnTaskId: depId,
-            createdAt: nowIso,
-          }));
-        this.taskRepo.setDependencies(workspaceId, taskId, validDeps);
+      if (nextStatus !== existing.status && (nextStatus === 'Completed' || nextStatus === 'Cancelled')) {
+        this.releaseTask(workspaceId, taskId, nextStatus === 'Completed' ? 'completed' : 'released', actor);
       }
 
       return this.taskRepo.updateTask(workspaceId, taskId, {
         title: updates.title,
         description: updates.description,
         priority: updates.priority,
-        status: updates.status,
+        status: nextStatus,
         assignedAgentId: updates.assignedAgentId,
         allowSharedAssignment:
           updates.allowSharedAssignment !== undefined
@@ -327,51 +418,60 @@ export class TaskService {
 
     const dto = this.taskRepo.hydrateTaskDTO(updatedRow);
 
-    if (updates.status && updates.status !== existing.status) {
+    const event = {
+      workspaceId,
+      projectId: dto.projectId,
+      taskId: dto.id,
+      userId: actor.userId ?? null,
+      agentId: actor.agentId ?? dto.assignedAgentId ?? null,
+    };
+    if (reassigning) {
       this.activityService.recordEvent({
-        workspaceId,
-        projectId: dto.projectId,
-        taskId: dto.id,
-        userId: actor.userId ?? null,
-        agentId: actor.agentId ?? dto.assignedAgentId ?? null,
-        eventType: 'task.status_changed',
-        title: `Task "${dto.title}" moved from ${existing.status} to ${dto.status}`,
-        metadata: {
-          previousStatus: existing.status,
-          currentStatus: dto.status,
-          task: dto,
-        },
-      });
-    } else if (
-      updates.assignedAgentId !== undefined &&
-      updates.assignedAgentId !== existing.assigned_agent_id
-    ) {
-      this.activityService.recordEvent({
-        workspaceId,
-        projectId: dto.projectId,
-        taskId: dto.id,
-        userId: actor.userId ?? null,
-        agentId: dto.assignedAgentId ?? null,
+        ...event,
         eventType: 'task.assigned',
         title: dto.assignedAgentName
           ? `Assigned task "${dto.title}" to ${dto.assignedAgentName}`
           : `Unassigned task "${dto.title}"`,
-        metadata: { task: dto },
       });
-    } else {
+      this.notifyAssignee(dto);
+    }
+    if (dto.status !== existing.status) {
       this.activityService.recordEvent({
-        workspaceId,
-        projectId: dto.projectId,
-        taskId: dto.id,
-        userId: actor.userId ?? null,
+        ...event,
+        eventType: 'task.status_changed',
+        title: `"${dto.title}" moved from ${existing.status} to ${dto.status}`,
+        metadata: { previousStatus: existing.status, currentStatus: dto.status },
+      });
+      if (dto.status === 'Blocked') {
+        this.activityService.notifyPeople(
+          'taskBlocked',
+          {
+            workspaceId,
+            type: 'task.blocked',
+            title: `Task blocked: ${dto.title}`,
+            message: dto.assignedAgentName ? `${dto.assignedAgentName} cannot continue.` : 'It cannot continue.',
+            link: `/tasks/${dto.id}`,
+          },
+          { exceptUserId: actor.userId }
+        );
+      }
+    }
+    if (!reassigning && dto.status === existing.status) {
+      this.activityService.recordEvent({
+        ...event,
         agentId: actor.agentId ?? null,
         eventType: 'task.updated',
-        title: `Updated task "${dto.title}"`,
-        metadata: { task: dto },
+        title: `Edited "${dto.title}"`,
       });
     }
 
     return dto;
+  }
+
+  public isActiveAssignee(workspaceId: string, taskId: string, agentId: string): boolean {
+    return this.taskRepo
+      .getAssignmentsForTask(workspaceId, taskId)
+      .some((assignment) => assignment.agent_id === agentId && assignment.status === 'active');
   }
 
   public transitionStatus(
@@ -383,7 +483,7 @@ export class TaskService {
   ): TaskDTO {
     const dto = this.updateTask(workspaceId, taskId, actor, { status: newStatus });
     if (note) {
-      this.addComment(workspaceId, taskId, actor, `[Status -> ${newStatus}] ${note}`);
+      this.addComment(workspaceId, taskId, actor, `Moved to ${newStatus}: ${note}`);
     }
     return dto;
   }
@@ -454,9 +554,13 @@ export class TaskService {
         targetStatus = 'Claimed';
       }
 
-      const role = options?.role ?? (task.assigned_agent_id && task.assigned_agent_id !== agentId ? 'collaborator' : 'primary');
-      const nextPrimaryAgentId =
-        role === 'primary' || !task.assigned_agent_id ? agentId : task.assigned_agent_id;
+      this.assertCanMove(task, targetStatus);
+
+      // A shared task keeps the agent who took it first; later ones join as collaborators.
+      const joining = Boolean(task.assigned_agent_id && task.assigned_agent_id !== agentId);
+      const requestedRole = options?.role ?? (joining ? 'collaborator' : 'primary');
+      const role = joining ? (requestedRole === 'primary' ? 'collaborator' : requestedRole) : 'primary';
+      const nextPrimaryAgentId = task.assigned_agent_id ?? agentId;
 
       // Record assignment if not already actively assigned to this agent
       const existingAssignments = this.taskRepo.getAssignmentsForTask(workspaceId, taskId);
@@ -500,12 +604,18 @@ export class TaskService {
       agentId,
       userId: options?.actorUserId ?? null,
       eventType: 'task.claimed',
-      title: `Agent "${agent.display_name}" claimed task "${dto.title}"`,
-      description: `Status: ${dto.status}`,
-      metadata: { task: dto, agentId, agentName: agent.display_name },
+      title: `${agent.display_name} claimed "${dto.title}"`,
+      description: `${dto.priority} priority`,
     });
 
     return dto;
+  }
+
+  /** An agent, or a person on its behalf, gives a task back. */
+  public transferFrom(workspaceId: string, taskId: string, agentIds: Iterable<string>, actor: { userId?: string }): void {
+    this.db.transaction(() => {
+      for (const agentId of new Set(agentIds)) this.releaseTask(workspaceId, taskId, 'transferred', actor, agentId);
+    });
   }
 
   public deleteTask(workspaceId: string, taskId: string, userId: string): void {
@@ -515,14 +625,18 @@ export class TaskService {
       throw new AppError(404, 'NOT_FOUND', 'Task not found in workspace.');
     }
 
-    this.taskRepo.deleteTask(workspaceId, taskId);
+    assertNoActiveRuns(this.db, 'task_id', taskId, 'deleting this task');
+    this.db.transaction(() => {
+      this.releaseTask(workspaceId, taskId, 'released', { userId });
+      this.taskRepo.deleteTask(workspaceId, taskId);
+    });
 
     this.activityService.recordEvent({
       workspaceId,
       projectId: existing.project_id,
       userId,
       eventType: 'task.deleted',
-      title: `Deleted task "${existing.title}"`,
+      title: `Deleted "${existing.title}"`,
     });
   }
 
@@ -573,9 +687,8 @@ export class TaskService {
       userId: actor.userId ?? null,
       agentId: actor.agentId ?? null,
       eventType: 'task.comment_added',
-      title: `New comment on task "${task.title}"`,
+      title: `Comment on "${task.title}"`,
       description: content.slice(0, 140),
-      metadata: { comment: dto },
     });
 
     return dto;

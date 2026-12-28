@@ -16,7 +16,7 @@ import {
   TaskClaimSchema,
   TaskStatusTransitionSchema,
 } from '../validation/schemas';
-import { eventBroker } from '../events/event-broker';
+import { eventBroker, openEventStream } from '../events/event-broker';
 import { newId } from '../utils/crypto';
 
 export const agentApiRouter = Router();
@@ -167,7 +167,6 @@ agentApiRouter.get('/messages', requireRegisteredAgent, (req, res, next) => {
       {
         projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
         taskId: typeof req.query.taskId === 'string' ? req.query.taskId : undefined,
-        agentId: req.query.allWorkspace === 'true' ? undefined : req.agent!.id,
         unreadOnly: req.query.unreadOnly === 'true',
       }
     );
@@ -256,16 +255,8 @@ agentApiRouter.post('/file-claims/:claimId/renew', requireRegisteredAgent, (req,
 
 // GET /api/agent/events (SSE stream for external agents)
 agentApiRouter.get('/events', requireRegisteredAgent, (req, res) => {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-
-  const lastEventIdHeader = req.headers['last-event-id'] || req.query.lastEventId;
-  const lastEventId = lastEventIdHeader ? Number(lastEventIdHeader) : undefined;
-
+  openEventStream(res);
+  const lastEventId = req.headers['last-event-id'];
   const cleanup = eventBroker.addClient(
     {
       clientId: newId('sse_agt'),
@@ -273,10 +264,7 @@ agentApiRouter.get('/events', requireRegisteredAgent, (req, res) => {
       agentId: req.agent!.id,
       res,
     },
-    lastEventId
+    typeof lastEventId === 'string' ? lastEventId : undefined
   );
-
-  req.on('close', () => {
-    cleanup();
-  });
+  req.on('close', cleanup);
 });

@@ -1,24 +1,25 @@
 import { NextFunction, Request, Response } from 'express';
 import { getDb } from '../db/database';
-import { AuthService } from '../services/auth-service';
+import { AuthService, getSessionTtlMs } from '../services/auth-service';
 import {
+  ChangePasswordSchema,
   LoginUserSchema,
   RegisterUserSchema,
   UpdateUserProfileSchema,
 } from '../validation/schemas';
 import { AppError } from '../utils/errors';
 import { isLoopbackAddress } from '../utils/paths';
+import { isDesktopToken } from '../utils/desktop-token';
 
 const COOKIE_NAME = 'devrelay_session';
 
-function setSessionCookie(res: Response, token: string): void {
-  const isProd = process.env.NODE_ENV === 'production';
-  const ttlHours = Number(process.env.SESSION_TTL_HOURS || 168);
+function setSessionCookie(req: Request, res: Response, token: string): void {
   res.cookie(COOKIE_NAME, token, {
     httpOnly: true,
-    sameSite: 'lax',
-    secure: isProd,
-    maxAge: ttlHours * 3600 * 1000,
+    sameSite: 'strict',
+    // Follows the connection: the local app is served over plain http, where a secure cookie is dropped.
+    secure: req.secure,
+    maxAge: getSessionTtlMs(),
     path: '/',
   });
 }
@@ -32,7 +33,7 @@ export class AuthController {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      setSessionCookie(res, result.sessionToken);
+      setSessionCookie(req, res, result.sessionToken);
       res.status(201).json({
         user: result.user,
         sessionToken: result.sessionToken,
@@ -51,7 +52,7 @@ export class AuthController {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      setSessionCookie(res, result.sessionToken);
+      setSessionCookie(req, res, result.sessionToken);
       res.status(200).json({
         user: result.user,
         sessionToken: result.sessionToken,
@@ -81,7 +82,6 @@ export class AuthController {
       const { user, workspaces } = authService.validateSession(req.sessionToken!);
       res.status(200).json({
         user,
-        sessionToken: req.sessionToken,
         workspaces,
       });
     } catch (err) {
@@ -100,15 +100,20 @@ export class AuthController {
     }
   }
 
+  public static changePassword(req: Request, res: Response, next: NextFunction): void {
+    try {
+      const input = ChangePasswordSchema.parse(req.body);
+      new AuthService(getDb()).changePassword(req.user!.id, req.sessionToken!, input);
+      res.status(200).json({ changed: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   public static desktopBootstrap(req: Request, res: Response, next: NextFunction): void {
     try {
-      const remoteIp = req.socket?.remoteAddress || req.ip;
-      if (!isLoopbackAddress(remoteIp)) {
-        throw new AppError(
-          403,
-          'FORBIDDEN',
-          'Local desktop bootstrap is only permitted from loopback interfaces.'
-        );
+      if (!isLoopbackAddress(req.socket?.remoteAddress) || !isDesktopToken(req.headers['x-devrelay-desktop'])) {
+        throw new AppError(403, 'FORBIDDEN', 'Only the DevRelay desktop app can sign in without a password.');
       }
 
       const authService = new AuthService(getDb());
@@ -116,7 +121,7 @@ export class AuthController {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
-      setSessionCookie(res, result.sessionToken);
+      setSessionCookie(req, res, result.sessionToken);
       res.status(200).json({
         user: result.user,
         sessionToken: result.sessionToken,

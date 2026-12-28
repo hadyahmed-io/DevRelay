@@ -13,7 +13,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@devrelay/agent-client": "*",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

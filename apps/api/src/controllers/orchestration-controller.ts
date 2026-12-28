@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,14 +6,17 @@ import { NextFunction, Request, Response } from 'express';
 import { getDb } from '../db/database';
 import { ProviderRegistryService, runProcessCapture } from '../providers/provider-registry';
 import { LocalAgentRunner } from '../runner/local-runner';
-import { DEVRELAY_MCP_TOOLS, DevRelayMcpServer } from '../mcp/mcp-server';
+import { DEVRELAY_MCP_TOOLS, DevRelayMcpServer, JsonRpcRequest } from '../mcp/mcp-server';
 import { WorkspaceService } from '../services/workspace-service';
-import { ProjectService } from '../services/project-service';
+import { extractAgentApiKey, requireUserAuth } from '../auth/auth-middleware';
+import { APP_VERSION, findProjectFile, getDatabasePath, getLocalBaseUrl } from '../config';
+import { isDesktopToken } from '../utils/desktop-token';
+import { requestShutdown } from '../utils/lifecycle';
 import {
+  DesktopShutdownSchema,
   ProviderIdEnum,
   RegisterMcpProviderSchema,
   StartExecutionSchema,
-  TestProviderExecutionSchema,
   UpdateDesktopPreferencesSchema,
   UpdateRunnerPolicySchema,
 } from '../validation/schemas';
@@ -42,7 +46,7 @@ export class OrchestrationController {
     try {
       const db = getDb();
       const wsService = new WorkspaceService(db);
-      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Viewer');
+      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
 
       const registry = new ProviderRegistryService(db);
       const providers = await registry.detectAndVerifyAll();
@@ -56,7 +60,7 @@ export class OrchestrationController {
     try {
       const db = getDb();
       const wsService = new WorkspaceService(db);
-      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Viewer');
+      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
 
       const providerId = ProviderIdEnum.parse(req.params.providerId);
       const registry = new ProviderRegistryService(db);
@@ -75,44 +79,7 @@ export class OrchestrationController {
       wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
 
       const providerId = ProviderIdEnum.parse(req.params.providerId);
-      const input = TestProviderExecutionSchema.parse(req.body || {});
-
-      // Ensure disposable test workspace directory exists and is validated
-      const defaultSandboxDir = path.join(os.tmpdir(), 'devrelay-provider-sandbox');
-      fs.mkdirSync(defaultSandboxDir, { recursive: true });
-      const testWorkspaceDir = input.workingDirectory
-        ? validateWorkspaceDirectory(input.workingDirectory)
-        : validateWorkspaceDirectory(defaultSandboxDir);
-
-      // Find or create a project in the workspace for diagnostic runs
-      const projService = new ProjectService(db);
-      const existingProjects = projService.listProjects(req.params.workspaceId, req.user!.id);
-      let targetProject = existingProjects[0];
-      if (!targetProject) {
-        targetProject = projService.createProject(req.params.workspaceId, req.user!.id, {
-          name: 'Provider Verification Sandbox',
-          description: 'Disposable workspace project for verifying local CLI provider execution',
-          workspacePath: testWorkspaceDir,
-          techTags: ['TypeScript', 'CLI Verification'],
-        });
-      }
-
-      const runner = new LocalAgentRunner(db);
-      const execution = await runner.startExecution(req.params.workspaceId, req.user!.id, {
-        projectId: targetProject.id,
-        providerId,
-        workingDirectory: testWorkspaceDir,
-        customPrompt: input.prompt,
-        permissions: {
-          mode: 'accept-edits',
-          sandbox: false,
-          allowFileEdits: true,
-          autoClaimFiles: false,
-          timeoutSeconds: input.timeoutSeconds,
-        },
-      });
-
-      res.status(201).json({ execution });
+      res.status(200).json(await new ProviderRegistryService(db).testReply(providerId));
     } catch (err) {
       next(err);
     }
@@ -136,7 +103,7 @@ export class OrchestrationController {
     try {
       const db = getDb();
       const wsService = new WorkspaceService(db);
-      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
+      wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Admin');
 
       const input = UpdateRunnerPolicySchema.parse(req.body);
       const runner = new LocalAgentRunner(db);
@@ -147,14 +114,14 @@ export class OrchestrationController {
     }
   }
 
-  public static shutdownRunnerExecutions(req: Request, res: Response, next: NextFunction): void {
+  public static async shutdownRunnerExecutions(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const db = getDb();
       const wsService = new WorkspaceService(db);
       wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
 
       const runner = new LocalAgentRunner(db);
-      const cancelledCount = runner.shutdownAllExecutions();
+      const cancelledCount = await runner.shutdownAllExecutions(req.params.workspaceId);
       res.status(200).json({
         cancelledCount,
         runner: runner.getRunnerStatus(),
@@ -177,7 +144,8 @@ export class OrchestrationController {
         taskId: typeof req.query.taskId === 'string' ? req.query.taskId : undefined,
         agentId: typeof req.query.agentId === 'string' ? req.query.agentId : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : 50,
+        activeOnly: req.query.active === 'true',
+        limit: Number(req.query.limit) || undefined,
       });
 
       res.status(200).json({ executions });
@@ -218,18 +186,14 @@ export class OrchestrationController {
     }
   }
 
-  public static cancelExecution(req: Request, res: Response, next: NextFunction): void {
+  public static async cancelExecution(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const db = getDb();
       const wsService = new WorkspaceService(db);
       wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Member');
 
       const runner = new LocalAgentRunner(db);
-      const execution = runner.cancelExecution(
-        req.params.workspaceId,
-        req.params.executionId,
-        req.user!.id
-      );
+      const execution = await runner.cancelExecution(req.params.workspaceId, req.params.executionId);
       res.status(200).json({ execution });
     } catch (err) {
       next(err);
@@ -245,15 +209,11 @@ export class OrchestrationController {
 
       const mcpServer = new DevRelayMcpServer(db);
       const registry = new ProviderRegistryService(db);
-      const port = Number(process.env.PORT || 3001);
-      const host = process.env.HOST || '127.0.0.1';
-      const stdioScriptPath = path.resolve(process.cwd(), 'scripts', 'mcp-stdio-server.ts');
+      const bridge = findProjectFile('scripts', 'mcp-stdio-bridge.mjs');
 
       res.status(200).json({
-        status: 'online',
-        protocolVersion: '2025-03-26',
-        httpEndpoint: `http://${host}:${port}/api/mcp`,
-        stdioCommand: `npx tsx "${stdioScriptPath}"`,
+        httpEndpoint: `${getLocalBaseUrl()}/api/mcp`,
+        stdioCommand: bridge ? `node "${bridge}"` : null,
         tools: DEVRELAY_MCP_TOOLS,
         auditLogs: mcpServer.listAuditLogs(req.params.workspaceId, 40),
         providers: registry.getCachedProviders(),
@@ -299,15 +259,12 @@ export class OrchestrationController {
       wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Admin');
 
       const input = RegisterMcpProviderSchema.parse(req.body);
-      const port = Number(process.env.PORT || 3001);
-      const host = process.env.HOST || '127.0.0.1';
-      const serverUrl = `http://${host}:${port}/api/mcp`;
-
-      const mcpServer = new DevRelayMcpServer(db);
-      const result = await mcpServer.registerWithProviderCli(
+      const result = await new DevRelayMcpServer(db).registerWithProviderCli(
         req.params.workspaceId,
+        req.user!.id,
         input.providerId,
-        serverUrl
+        input.agentId,
+        `${getLocalBaseUrl()}/api/mcp`
       );
 
       res.status(200).json(result);
@@ -316,42 +273,26 @@ export class OrchestrationController {
     }
   }
 
-  // Streamable HTTP JSON-RPC 2.0 MCP Server Endpoint
+  // MCP endpoint (Streamable HTTP, JSON answers)
   public static handleMcpHttpJsonRpc(req: Request, res: Response, next: NextFunction): void {
     try {
-      const hasAgentKeyHeader =
-        typeof req.headers['x-agent-api-key'] === 'string' ||
-        (typeof req.headers.authorization === 'string' &&
-          req.headers.authorization.startsWith('Bearer dvr_'));
-      const remoteIp = req.socket?.remoteAddress || req.ip;
-      if (!hasAgentKeyHeader && !isLoopbackAddress(remoteIp)) {
-        throw new AppError(
-          401,
-          'UNAUTHORIZED',
-          'Agent API key is required for non-loopback MCP requests.'
-        );
-      }
-
-      const db = getDb();
-      const mcpServer = new DevRelayMcpServer(db);
-      const actor = mcpServer.resolveActorFromHeaders(
-        req.headers as Record<string, string | string[] | undefined>,
-        typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined
-      );
+      const mcpServer = new DevRelayMcpServer(getDb());
+      const actor = mcpServer.resolveActor(extractAgentApiKey(req));
 
       if (req.method === 'GET') {
-        res.status(200).json({
-          name: 'devrelay-mcp-server',
-          version: '2.0.0',
-          protocolVersion: '2025-03-26',
-          toolsCount: DEVRELAY_MCP_TOOLS.length,
-          tools: DEVRELAY_MCP_TOOLS.map((t) => t.name),
-        });
+        // This server never starts a message itself, so there is no stream to open.
+        res.setHeader('Allow', 'POST');
+        res.status(405).json({ error: { code: 'INVALID_INPUT', message: 'Send MCP messages with POST.' } });
         return;
       }
 
-      const rpcResponse = mcpServer.handleJsonRpcRequest(req.body || {}, actor);
-      res.status(200).json(rpcResponse);
+      const replies = (Array.isArray(req.body) ? req.body : [req.body])
+        .map((message: JsonRpcRequest) => mcpServer.handleJsonRpcRequest(message, actor))
+        .filter((reply) => reply !== null);
+      if (replies.length === 0) {
+        res.status(202).flushHeaders();
+        res.end();
+      } else res.status(200).json(Array.isArray(req.body) ? replies : replies[0]);
     } catch (err) {
       next(err);
     }
@@ -375,13 +316,13 @@ export class OrchestrationController {
       }
 
       res.status(200).json({
-        appVersion: '2.0.0',
+        appVersion: APP_VERSION,
+        isDesktopApp: Boolean(process.env.DEVRELAY_DESKTOP_TOKEN),
         platform: process.platform,
         arch: process.arch,
         hostname: os.hostname(),
         nodeVersion: process.version,
-        cwd: process.cwd(),
-        databasePath: path.resolve(process.env.DATABASE_PATH || './database/devrelay.db'),
+        databasePath: getDatabasePath(),
         runner: runner.getRunnerStatus(),
         preferences,
       });
@@ -417,60 +358,87 @@ export class OrchestrationController {
     }
   }
 
+  /** The desktop window asks for this before it closes. See docs/ARCHITECTURE.md, "Closing the app". */
+  public static shutdownFromDesktop(req: Request, res: Response, next: NextFunction): void {
+    const run = (): void => {
+      try {
+        const { mode } = DesktopShutdownSchema.parse(req.body || {});
+        const { activeExecutionsCount, shutdownPolicy } = new LocalAgentRunner(getDb()).getRunnerStatus();
+        if (mode === 'auto' && activeExecutionsCount > 0 && shutdownPolicy === 'prompt') {
+          res.status(200).json({ state: 'ask', activeRuns: activeExecutionsCount });
+          return;
+        }
+        const waitForRuns = mode === 'wait' || (mode === 'auto' && shutdownPolicy === 'wait_for_completion');
+        if (!requestShutdown({ waitForRuns })) {
+          throw new AppError(409, 'CONFLICT', 'This server is not managed by the desktop app.');
+        }
+        res.setHeader('Connection', 'close');
+        res.status(202).json({ state: 'closing', activeRuns: activeExecutionsCount });
+      } catch (err) {
+        next(err);
+      }
+    };
+    if (!process.env.DEVRELAY_DESKTOP_TOKEN) {
+      next(new AppError(403, 'FORBIDDEN', 'Only the DevRelay desktop app can do this.'));
+    } else if (isDesktopToken(req.headers['x-devrelay-desktop'])) {
+      run();
+    } else {
+      requireUserAuth(req, res, (err) => (err ? next(err) : run()));
+    }
+  }
+
   public static async selectFolderDialog(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      requireThisComputer(req);
       if (process.platform !== 'win32') {
-        res.status(200).json({ cancelled: false, path: process.cwd() });
-        return;
+        throw new AppError(400, 'INVALID_INPUT', 'Folder picking is only available on Windows. Type the path instead.');
       }
-
-      const initialDir =
-        typeof req.body?.initialDir === 'string' && fs.existsSync(req.body.initialDir)
-          ? path.resolve(req.body.initialDir)
-          : process.cwd();
-
-      const psScript = [
+      const requested = typeof req.body?.initialDir === 'string' ? req.body.initialDir : '';
+      const startDir = requested && fs.existsSync(requested) ? path.resolve(requested) : os.homedir();
+      // The path travels in an environment variable, so it can never be read as PowerShell code.
+      const script = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
         'Add-Type -AssemblyName System.Windows.Forms;',
         '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
-        '$dlg.Description = "Select Project Workspace Directory for DevRelay";',
-        '$dlg.ShowNewFolderButton = $true;',
-        `$dlg.SelectedPath = '${initialDir.replace(/'/g, "''")}';`,
-        '$top = New-Object System.Windows.Forms.Form;',
-        '$top.TopMost = $true;',
-        'if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+        "$dlg.Description = 'Choose the project folder';",
+        '$dlg.SelectedPath = $env:DEVRELAY_START_DIR;',
+        '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true;',
+        "if ($dlg.ShowDialog($top) -eq 'OK') { [Console]::Out.Write($dlg.SelectedPath) }",
       ].join(' ');
-
-      const result = await runProcessCapture(
-        'powershell.exe',
-        ['-NoProfile', '-STA', '-Command', psScript],
-        { timeoutMs: 120000 }
-      );
-
-      const selected = result.stdout.trim().split(/\r?\n/).pop()?.trim() || '';
-      if (!selected) {
-        res.status(200).json({ cancelled: true, path: null });
-        return;
-      }
-
-      res.status(200).json({
-        cancelled: false,
-        path: path.resolve(selected),
+      const result = await runProcessCapture('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
+        timeoutMs: 300_000,
+        env: { ...process.env, DEVRELAY_START_DIR: startDir },
       });
+      if (result.exitCode !== 0 && !result.timedOut) {
+        throw new AppError(500, 'INTERNAL_ERROR', 'The folder window could not be opened. Type the path instead.');
+      }
+      const selected = result.stdout.trim();
+      res.status(200).json(selected ? { cancelled: false, path: selected } : { cancelled: true, path: null });
     } catch (err) {
       next(err);
     }
   }
 
-  public static async openInExplorer(req: Request, res: Response, next: NextFunction): Promise<void> {
+  public static openInExplorer(req: Request, res: Response, next: NextFunction): void {
     try {
-      const rawPath = typeof req.body?.path === 'string' ? req.body.path : process.cwd();
-      const targetPath = validateWorkspaceDirectory(rawPath);
-      if (process.platform === 'win32') {
-        await runProcessCapture('explorer.exe', [targetPath], { timeoutMs: 4000 });
-      }
-      res.status(200).json({ opened: true, path: targetPath });
+      requireThisComputer(req);
+      const target = validateWorkspaceDirectory(typeof req.body?.path === 'string' ? req.body.path : '');
+      const opener = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(opener, [target], { detached: true, stdio: 'ignore' });
+      child.once('error', () => next(new AppError(500, 'INTERNAL_ERROR', 'The folder could not be opened.')));
+      child.once('spawn', () => {
+        child.unref();
+        res.status(200).json({ opened: true, path: target });
+      });
     } catch (err) {
       next(err);
     }
+  }
+}
+
+/** Folder windows open on the computer DevRelay runs on, so only someone sitting at it may ask. */
+function requireThisComputer(req: Request): void {
+  if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+    throw new AppError(403, 'FORBIDDEN', 'This only works on the computer DevRelay runs on.');
   }
 }

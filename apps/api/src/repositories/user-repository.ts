@@ -131,6 +131,18 @@ export class UserRepository {
     return { session, user };
   }
 
+  public findFirst(): UserRow | undefined {
+    return this.db.get<UserRow>('SELECT * FROM users ORDER BY created_at ASC LIMIT 1');
+  }
+
+  public updatePassword(id: string, passwordHash: string, nowIso: string): void {
+    this.db.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', passwordHash, nowIso, id);
+  }
+
+  public deleteOtherSessions(userId: string, keepTokenHash: string): void {
+    this.db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', userId, keepTokenHash);
+  }
+
   public deleteSessionByHash(tokenHash: string): void {
     this.db.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
   }

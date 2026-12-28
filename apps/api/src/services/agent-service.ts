@@ -12,7 +12,7 @@ import { ProjectRepository } from '../repositories/project-repository';
 import { TaskRepository } from '../repositories/task-repository';
 import { FileClaimRepository, mapFileClaimRow } from '../repositories/file-claim-repository';
 import { CoordinationRepository, mapActivityEventRow } from '../repositories/coordination-repository';
-import { WorkspaceService } from './workspace-service';
+import { assertNoActiveRuns, WorkspaceService } from './workspace-service';
 import { ActivityService } from './activity-service';
 import { AgentStatus } from '../validation/schemas';
 import { AppError } from '../utils/errors';
@@ -38,6 +38,22 @@ export class AgentService {
     this.activityService = new ActivityService(db);
   }
 
+  public requireActiveWorkspace(workspaceId: string): void {
+    this.workspaceService.requireActive(workspaceId);
+  }
+
+  private requireProject(workspaceId: string, projectId?: string | null): void {
+    if (projectId && !this.projectRepo.findById(workspaceId, projectId)) {
+      throw new AppError(404, 'NOT_FOUND', 'Project not found in workspace.');
+    }
+  }
+
+  private requireTask(workspaceId: string, taskId?: string | null): void {
+    if (taskId && !this.taskRepo.findById(workspaceId, taskId)) {
+      throw new AppError(404, 'NOT_FOUND', 'Task not found in workspace.');
+    }
+  }
+
   public sweepStaleAgents(nowIso = new Date().toISOString()): AgentDTO[] {
     const newlyOffline = this.agentRepo.findAndMarkStaleAgentsOffline(nowIso);
     const dtos: AgentDTO[] = [];
@@ -51,8 +67,17 @@ export class AgentService {
         projectId: dto.projectId,
         agentId: dto.id,
         eventType: 'agent.offline',
-        title: `Agent "${dto.displayName}" marked Offline (heartbeat timeout)`,
-        description: `Last heartbeat: ${dto.lastHeartbeatAt || 'never'}`,
+        title: `${dto.displayName} went offline`,
+        description: 'It stopped sending signs of life.',
+      });
+      this.activityService.notifyPeople('agentOffline', {
+        workspaceId: dto.workspaceId,
+        type: 'agent.offline',
+        title: `${dto.displayName} went offline`,
+        message: dto.currentTaskTitle
+          ? `It was working on "${dto.currentTaskTitle}".`
+          : 'It stopped sending signs of life.',
+        link: `/agents/${dto.id}`,
       });
     }
 
@@ -111,12 +136,7 @@ export class AgentService {
   ): { agent: AgentDTO; apiKey: AgentApiKeyDTO; rawApiKey: string } {
     this.workspaceService.requireMembership(workspaceId, userId, 'Admin');
 
-    if (input.projectId) {
-      const proj = this.projectRepo.findById(workspaceId, input.projectId);
-      if (!proj) {
-        throw new AppError(404, 'NOT_FOUND', 'Associated project not found in workspace.');
-      }
-    }
+    this.requireProject(workspaceId, input.projectId);
 
     const nowIso = new Date().toISOString();
     const agentId = newId('agt');
@@ -133,7 +153,8 @@ export class AgentService {
         provider_id: input.providerId ?? null,
         role_description: input.roleDescription ?? '',
         capabilities: JSON.stringify(input.capabilities ?? []),
-        status: 'Offline',
+        // DevRelay can start a CLI-backed agent at any time; others are offline until they connect.
+        status: input.providerId ? 'Idle' : 'Offline',
         current_task_id: null,
         last_heartbeat_at: null,
         connection_info: JSON.stringify(input.connectionInfo ?? {}),
@@ -170,8 +191,8 @@ export class AgentService {
       agentId: agentDto.id,
       userId,
       eventType: 'agent.provisioned',
-      title: `Provisioned agent "${agentDto.displayName}" (${agentDto.agentType})`,
-      description: `API key ${keyDto.keyPrefix}... generated.`,
+      title: `Added agent ${agentDto.displayName}`,
+      description: 'It has its own key.',
     });
 
     return {
@@ -197,6 +218,8 @@ export class AgentService {
     }
   ): AgentDTO {
     this.workspaceService.requireMembership(workspaceId, userId, 'Member');
+    this.requireProject(workspaceId, updates.projectId);
+    this.requireTask(workspaceId, updates.currentTaskId);
     const nowIso = new Date().toISOString();
 
     const updated = this.agentRepo.updateAgent(workspaceId, agentId, {
@@ -235,13 +258,14 @@ export class AgentService {
       throw new AppError(404, 'NOT_FOUND', 'Agent not found in workspace.');
     }
 
+    assertNoActiveRuns(this.db, 'agent_id', agentId, 'removing this agent');
     this.agentRepo.deleteAgent(workspaceId, agentId);
 
     this.activityService.recordEvent({
       workspaceId,
       userId,
       eventType: 'agent.deleted',
-      title: `Removed agent "${existing.display_name}" from workspace`,
+      title: `Removed agent ${existing.display_name}`,
     });
   }
 
@@ -294,7 +318,7 @@ export class AgentService {
       agentId: input.agentId ?? null,
       userId,
       eventType: 'apikey.created',
-      title: `Created API key "${input.name}" (${generated.keyPrefix}...)`,
+      title: `Created the key "${input.name}"`,
     });
 
     return {
@@ -306,6 +330,7 @@ export class AgentService {
   public revokeApiKey(workspaceId: string, keyId: string, userId: string): void {
     this.workspaceService.requireMembership(workspaceId, userId, 'Admin');
     const nowIso = new Date().toISOString();
+    const key = this.agentRepo.listApiKeysByWorkspace(workspaceId).find((k) => k.id === keyId);
     const ok = this.agentRepo.revokeApiKey(workspaceId, keyId, nowIso);
     if (!ok) {
       throw new AppError(404, 'NOT_FOUND', 'Active API key not found in workspace.');
@@ -315,7 +340,7 @@ export class AgentService {
       workspaceId,
       userId,
       eventType: 'apikey.revoked',
-      title: `Revoked agent API key (${keyId})`,
+      title: `Turned off the key "${key?.name ?? keyId}"`,
     });
   }
 
@@ -357,12 +382,7 @@ export class AgentService {
     const workspaceId = keyRow.workspace_id;
     const nowIso = new Date().toISOString();
 
-    if (input.projectId) {
-      const proj = this.projectRepo.findById(workspaceId, input.projectId);
-      if (!proj) {
-        throw new AppError(404, 'NOT_FOUND', 'Specified projectId does not exist in this workspace.');
-      }
-    }
+    this.requireProject(workspaceId, input.projectId);
 
     let agentRow: AgentRow;
 
@@ -429,9 +449,8 @@ export class AgentService {
       projectId: dto.projectId,
       agentId: dto.id,
       eventType: 'agent.registered',
-      title: `Agent "${dto.displayName}" connected and registered`,
-      description: `Type: ${dto.agentType} | Status: ${dto.status}`,
-      metadata: { agent: dto },
+      title: `${dto.displayName} connected`,
+      description: `It works through ${dto.agentType}.`,
     });
 
     return dto;
@@ -445,6 +464,7 @@ export class AgentService {
       connectionInfo?: Record<string, unknown>;
     }
   ): AgentDTO {
+    this.requireTask(agentRow.workspace_id, input.currentTaskId);
     const nowIso = new Date().toISOString();
     const prevStatus = agentRow.status;
     const nextStatus: AgentStatus =
@@ -469,8 +489,8 @@ export class AgentService {
         agentId: dto.id,
         taskId: dto.currentTaskId,
         eventType: 'agent.status_changed',
-        title: `Agent "${dto.displayName}" status changed from ${prevStatus} to ${nextStatus}`,
-        metadata: { previousStatus: prevStatus, currentStatus: nextStatus, agent: dto },
+        title: `${dto.displayName} went from ${prevStatus} to ${nextStatus}`,
+        metadata: { previousStatus: prevStatus, currentStatus: nextStatus },
       });
     } else {
       eventBroker.publish({
@@ -480,7 +500,7 @@ export class AgentService {
         agentId: dto.id,
         type: 'agent.heartbeat',
         payload: { agent: dto },
-      });
+      }, { transient: true });
     }
 
     return dto;

@@ -1,19 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 import { AppDatabase } from '../db/database';
+import { APP_VERSION } from '../config';
 import { TaskService } from '../services/task-service';
-import { ProjectService } from '../services/project-service';
 import { FileClaimService } from '../services/file-claim-service';
 import { CoordinationService } from '../services/coordination-service';
 import { AgentService } from '../services/agent-service';
-import { ActivityService } from '../services/activity-service';
 import { ProjectRepository, mapProjectRow } from '../repositories/project-repository';
 import { TaskRepository } from '../repositories/task-repository';
-import { FileClaimRepository, mapFileClaimRow } from '../repositories/file-claim-repository';
-import { CoordinationRepository, mapMessageRow } from '../repositories/coordination-repository';
 import { ProviderRegistryService, redactSensitiveText, runProcessCapture } from '../providers/provider-registry';
-import { ProviderId, TaskStatusEnum } from '../validation/schemas';
+import { isValidTaskStatusTransition, ProviderId, TaskStatusEnum } from '../validation/schemas';
 import { newId } from '../utils/crypto';
 import { AppError } from '../utils/errors';
 import { redactObject } from '../utils/logger';
@@ -35,7 +33,6 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string', description: 'Workspace ID (optional if authenticated as agent)' },
         taskId: { type: 'string', description: 'Task ID to inspect' },
       },
       required: ['taskId'],
@@ -47,7 +44,6 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string', description: 'Project ID to inspect' },
       },
       required: ['projectId'],
@@ -55,13 +51,11 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'get_assigned_tasks',
-    description: 'List tasks assigned to an agent or available in the workspace/project.',
+    description: 'List the tasks assigned to you, and the unassigned tasks that are ready to start.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string' },
-        agentId: { type: 'string' },
         status: { type: 'string' },
       },
     },
@@ -72,11 +66,9 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         taskId: { type: 'string' },
         status: { type: 'string', enum: ['Backlog', 'Ready', 'Claimed', 'In Progress', 'Blocked', 'In Review', 'Completed', 'Cancelled'] },
         note: { type: 'string' },
-        agentId: { type: 'string' },
       },
       required: ['taskId', 'status'],
     },
@@ -87,9 +79,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string' },
-        agentId: { type: 'string' },
         taskId: { type: 'string' },
         path: { type: 'string', description: 'Relative repository file path (e.g. src/api/users.ts)' },
         reason: { type: 'string' },
@@ -104,9 +94,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         claimId: { type: 'string' },
-        agentId: { type: 'string' },
         leaseSeconds: { type: 'number' },
       },
       required: ['claimId'],
@@ -118,9 +106,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         claimId: { type: 'string' },
-        agentId: { type: 'string' },
       },
       required: ['claimId'],
     },
@@ -131,7 +117,6 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string' },
       },
     },
@@ -142,10 +127,8 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string' },
         taskId: { type: 'string' },
-        senderAgentId: { type: 'string' },
         recipientAgentId: { type: 'string' },
         messageType: { type: 'string', enum: ['direct', 'broadcast', 'task'] },
         content: { type: 'string' },
@@ -155,14 +138,12 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'get_agent_messages',
-    description: 'Retrieve recent messages for the workspace, project, task, or recipient agent.',
+    description: 'Read recent messages sent to you or to everyone, and mark them as read.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         projectId: { type: 'string' },
         taskId: { type: 'string' },
-        agentId: { type: 'string' },
       },
     },
   },
@@ -172,9 +153,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         taskId: { type: 'string' },
-        fromAgentId: { type: 'string' },
         toAgentId: { type: 'string' },
         summary: { type: 'string' },
         workCompleted: { type: 'string' },
@@ -192,9 +171,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         taskId: { type: 'string' },
-        agentId: { type: 'string' },
         summary: { type: 'string' },
         filesModified: { type: 'array', items: { type: 'string' } },
       },
@@ -207,9 +184,7 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string' },
         taskId: { type: 'string' },
-        agentId: { type: 'string' },
         blockerDescription: { type: 'string' },
       },
       required: ['taskId', 'blockerDescription'],
@@ -220,632 +195,405 @@ export const DEVRELAY_MCP_TOOLS: McpToolDefinition[] = [
 export interface McpActorContext {
   workspaceId: string;
   agentId?: string | null;
+  /** Set when a signed-in person tries a tool from the DevRelay window. */
   userId?: string | null;
+}
+
+const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+
+const id = z.string().trim().min(1).max(200);
+const optionalId = id.nullish();
+const text = (max: number) => z.string().trim().min(1).max(max);
+const lease = z.number().int().min(10).max(86400).optional();
+const files = z.array(z.string().trim().min(1).max(512)).max(200).optional();
+
+const TOOL_ARGS = {
+  get_task_context: z.object({ taskId: id }),
+  get_project_context: z.object({ projectId: id }),
+  get_assigned_tasks: z.object({ projectId: optionalId, agentId: optionalId, status: TaskStatusEnum.nullish() }),
+  update_task_status: z.object({ taskId: id, status: TaskStatusEnum, note: text(4000).optional() }),
+  claim_file: z.object({
+    projectId: id,
+    path: text(512),
+    taskId: optionalId,
+    reason: z.string().trim().max(500).optional(),
+    leaseSeconds: lease,
+  }),
+  renew_file_claim: z.object({ claimId: id, leaseSeconds: lease }),
+  release_file_claim: z.object({ claimId: id }),
+  get_active_file_claims: z.object({ projectId: optionalId }),
+  send_agent_message: z.object({
+    projectId: optionalId,
+    taskId: optionalId,
+    recipientAgentId: optionalId,
+    messageType: z.enum(['direct', 'broadcast', 'task']).optional(),
+    content: text(8000),
+  }),
+  get_agent_messages: z.object({ projectId: optionalId, taskId: optionalId }),
+  create_handoff: z.object({
+    taskId: id,
+    toAgentId: optionalId,
+    summary: text(1000),
+    workCompleted: text(8000),
+    filesModified: files,
+    remainingWork: z.string().max(8000).optional(),
+    implementationDecisions: z.string().max(8000).optional(),
+    knownIssues: z.string().max(8000).optional(),
+  }),
+  submit_task_completion: z.object({ taskId: id, summary: text(4000), filesModified: files }),
+  report_blocker: z.object({ taskId: id, blockerDescription: text(4000) }),
+};
+type ToolName = keyof typeof TOOL_ARGS;
+type ToolArgs<T extends ToolName> = z.infer<(typeof TOOL_ARGS)[T]>;
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
 }
 
 export class DevRelayMcpServer {
   private readonly taskService: TaskService;
-  private readonly projectService: ProjectService;
   private readonly fileClaimService: FileClaimService;
   private readonly coordService: CoordinationService;
   private readonly agentService: AgentService;
-  private readonly activityService: ActivityService;
   private readonly projectRepo: ProjectRepository;
   private readonly taskRepo: TaskRepository;
-  private readonly fileClaimRepo: FileClaimRepository;
-  private readonly coordRepo: CoordinationRepository;
   private readonly providerRegistry: ProviderRegistryService;
 
   constructor(private readonly db: AppDatabase) {
     this.taskService = new TaskService(db);
-    this.projectService = new ProjectService(db);
     this.fileClaimService = new FileClaimService(db);
     this.coordService = new CoordinationService(db);
     this.agentService = new AgentService(db);
-    this.activityService = new ActivityService(db);
     this.projectRepo = new ProjectRepository(db);
     this.taskRepo = new TaskRepository(db);
-    this.fileClaimRepo = new FileClaimRepository(db);
-    this.coordRepo = new CoordinationRepository(db);
     this.providerRegistry = new ProviderRegistryService(db);
   }
 
-  public resolveActorFromHeaders(headers: Record<string, string | string[] | undefined>, fallbackWorkspaceId?: string): McpActorContext {
-    const rawAgentKey =
-      (typeof headers['x-agent-api-key'] === 'string' ? headers['x-agent-api-key'] : undefined) ||
-      (typeof headers.authorization === 'string' && headers.authorization.startsWith('Bearer dvr_')
-        ? headers.authorization.slice('Bearer '.length).trim()
-        : undefined);
-
-    if (rawAgentKey) {
-      const { keyRow, agentRow } = this.agentService.verifyApiKey(rawAgentKey);
-      return {
-        workspaceId: keyRow.workspace_id,
-        agentId: agentRow?.id ?? keyRow.agent_id ?? null,
-      };
+  /** Every MCP client identifies itself with an agent's API key, even on this computer. */
+  public resolveActor(rawKey: string | undefined): McpActorContext {
+    if (!rawKey) {
+      throw new AppError(401, 'UNAUTHORIZED', "Send an agent's API key as \"Authorization: Bearer dvr_live_...\".");
     }
-
-    if (fallbackWorkspaceId) {
-      return { workspaceId: fallbackWorkspaceId };
+    const { keyRow, agentRow } = this.agentService.verifyApiKey(rawKey);
+    if (!agentRow) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'This key is not linked to an agent yet. Create a key for an agent, or register one with POST /api/agent/register.'
+      );
     }
-
-    // Default to first active workspace for local desktop MCP bridge
-    const firstWs = this.db.get<{ id: string }>(
-      `SELECT id FROM workspaces WHERE status = 'active' ORDER BY is_demo ASC, created_at ASC LIMIT 1`
-    );
-    if (!firstWs) {
-      throw new AppError(401, 'MCP_NO_WORKSPACE', 'No active workspace found for MCP request.');
-    }
-    return { workspaceId: firstWs.id };
+    this.agentService.requireActiveWorkspace(keyRow.workspace_id);
+    // Agents that connect from outside are online as long as they keep calling.
+    if (!agentRow.provider_id) this.agentService.recordHeartbeat(agentRow, {});
+    return { workspaceId: keyRow.workspace_id, agentId: agentRow.id };
   }
 
   public executeTool(
     toolName: string,
     rawArgs: Record<string, unknown>,
-    actorContext: McpActorContext
+    actor: McpActorContext
   ): Record<string, unknown> {
-    if (
-      rawArgs.workspaceId &&
-      String(rawArgs.workspaceId) !== actorContext.workspaceId
-    ) {
-      throw new AppError(
-        403,
-        'FORBIDDEN',
-        'Cross-workspace access is not permitted for this MCP session.'
-      );
+    if (rawArgs.workspaceId && String(rawArgs.workspaceId) !== actor.workspaceId) {
+      throw new AppError(403, 'FORBIDDEN', 'Cross-workspace access is not permitted for this MCP session.');
     }
-
-    if (actorContext.agentId && !actorContext.userId) {
-      for (const field of ['agentId', 'senderAgentId', 'fromAgentId'] as const) {
-        if (rawArgs[field] && String(rawArgs[field]) !== actorContext.agentId) {
-          throw new AppError(
-            403,
-            'FORBIDDEN',
-            `Cannot impersonate another agent via ${field} in an agent-bound MCP session.`
-          );
-        }
-      }
+    const named = (['senderAgentId', 'fromAgentId', 'agentId'] as const)
+      .map((field) => rawArgs[field])
+      .filter((value): value is string => typeof value === 'string' && value !== '');
+    if (!actor.userId && named.some((agentId) => agentId !== actor.agentId)) {
+      throw new AppError(403, 'FORBIDDEN', 'Cannot impersonate another agent in an agent-bound MCP session.');
     }
-
-    const workspaceId = actorContext.workspaceId;
-    const agentId = (rawArgs.agentId ? String(rawArgs.agentId) : actorContext.agentId) ?? undefined;
-    const nowIso = new Date().toISOString();
+    const agentId = actor.agentId ?? named[0] ?? null;
 
     try {
-      let result: Record<string, unknown>;
-
-      switch (toolName) {
-        case 'get_task_context': {
-          const taskId = String(rawArgs.taskId || '');
-          if (!taskId) throw new AppError(400, 'INVALID_INPUT', 'taskId is required.');
-          result = this.taskService.getTaskWithContext(workspaceId, taskId, { agentId });
-          break;
-        }
-
-        case 'get_project_context': {
-          const projectId = String(rawArgs.projectId || '');
-          if (!projectId) throw new AppError(400, 'INVALID_INPUT', 'projectId is required.');
-          const projRow = this.projectRepo.findById(workspaceId, projectId);
-          if (!projRow) throw new AppError(404, 'NOT_FOUND', 'Project not found.');
-          const project = mapProjectRow(projRow);
-          const tasks = this.taskRepo
-            .listByWorkspace(workspaceId, { projectId })
-            .map((t) => this.taskRepo.hydrateTaskDTO(t));
-          const activeClaims = this.fileClaimRepo
-            .listByWorkspace(workspaceId, { projectId, status: 'active' })
-            .map(mapFileClaimRow);
-          result = { project, tasks, activeClaims };
-          break;
-        }
-
-        case 'get_assigned_tasks': {
-          const tasks = this.taskRepo
-            .listByWorkspace(workspaceId, {
-              projectId: rawArgs.projectId ? String(rawArgs.projectId) : undefined,
-              assignedAgentId: agentId,
-              status: rawArgs.status ? String(rawArgs.status) : undefined,
-            })
-            .map((t) => this.taskRepo.hydrateTaskDTO(t));
-          result = { tasks };
-          break;
-        }
-
-        case 'update_task_status': {
-          const taskId = String(rawArgs.taskId || '');
-          const status = TaskStatusEnum.parse(rawArgs.status);
-          const note = rawArgs.note ? String(rawArgs.note) : undefined;
-          const updated = this.taskService.transitionStatus(
-            workspaceId,
-            taskId,
-            { agentId },
-            status,
-            note
-          );
-          result = { task: updated };
-          break;
-        }
-
-        case 'claim_file': {
-          const projectId = String(rawArgs.projectId || '');
-          const filePath = String(rawArgs.path || rawArgs.filePath || '');
-          const claimActorAgentId = agentId || this.getDefaultAgentId(workspaceId);
-          const claimed = this.fileClaimService.claimFile(
-            workspaceId,
-            claimActorAgentId,
-            {
-              projectId,
-              path: filePath,
-              taskId: rawArgs.taskId ? String(rawArgs.taskId) : null,
-              reason: rawArgs.reason
-                ? String(rawArgs.reason)
-                : rawArgs.intent
-                  ? String(rawArgs.intent)
-                  : 'Claimed via DevRelay MCP tool',
-              leaseSeconds: typeof rawArgs.leaseSeconds === 'number' ? rawArgs.leaseSeconds : 1800,
-              actorUserId: actorContext.userId ?? undefined,
-            }
-          );
-          result = claimed;
-          break;
-        }
-
-        case 'renew_file_claim': {
-          const claimId = String(rawArgs.claimId || '');
-          const claimActorAgentId = agentId || this.getDefaultAgentId(workspaceId);
-          const renewed = this.fileClaimService.renewClaim(
-            workspaceId,
-            claimId,
-            { agentId: claimActorAgentId },
-            typeof rawArgs.leaseSeconds === 'number' ? rawArgs.leaseSeconds : undefined
-          );
-          result = { claim: renewed };
-          break;
-        }
-
-        case 'release_file_claim': {
-          const claimId = String(rawArgs.claimId || '');
-          const claimActorAgentId = agentId || this.getDefaultAgentId(workspaceId);
-          const released = this.fileClaimService.releaseClaim(workspaceId, claimId, {
-            agentId: claimActorAgentId,
-          });
-          result = { claim: released };
-          break;
-        }
-
-        case 'get_active_file_claims': {
-          const claims = this.fileClaimRepo
-            .listByWorkspace(workspaceId, {
-              projectId: rawArgs.projectId ? String(rawArgs.projectId) : undefined,
-              status: 'active',
-            })
-            .map(mapFileClaimRow);
-          result = { claims };
-          break;
-        }
-
-        case 'send_agent_message': {
-          const senderAgentId =
-            (rawArgs.senderAgentId ? String(rawArgs.senderAgentId) : agentId) ||
-            this.getDefaultAgentId(workspaceId);
-          const msg = this.coordService.sendMessage(
-            workspaceId,
-            { agentId: senderAgentId },
-            {
-              projectId: rawArgs.projectId ? String(rawArgs.projectId) : null,
-              taskId: rawArgs.taskId ? String(rawArgs.taskId) : null,
-              recipientAgentId: rawArgs.recipientAgentId ? String(rawArgs.recipientAgentId) : null,
-              messageType:
-                rawArgs.messageType === 'broadcast' || rawArgs.messageType === 'task'
-                  ? rawArgs.messageType
-                  : 'direct',
-              content: String(rawArgs.content || rawArgs.body || ''),
-            }
-          );
-          result = { message: msg };
-          break;
-        }
-
-        case 'get_agent_messages': {
-          const messages = this.coordRepo
-            .listMessages(workspaceId, {
-              projectId: rawArgs.projectId ? String(rawArgs.projectId) : undefined,
-              taskId: rawArgs.taskId ? String(rawArgs.taskId) : undefined,
-              agentId,
-              limit: 30,
-            })
-            .map(mapMessageRow);
-          result = { messages };
-          break;
-        }
-
-        case 'create_handoff': {
-          const taskId = String(rawArgs.taskId || '');
-          const fromAgentId =
-            (rawArgs.fromAgentId ? String(rawArgs.fromAgentId) : agentId) ||
-            this.getDefaultAgentId(workspaceId);
-          const handoff = this.coordService.createHandoff(
-            workspaceId,
-            taskId,
-            fromAgentId,
-            {
-              toAgentId: rawArgs.toAgentId ? String(rawArgs.toAgentId) : null,
-              summary: String(rawArgs.summary || ''),
-              workCompleted: String(rawArgs.workCompleted || ''),
-              filesModified: Array.isArray(rawArgs.filesModified)
-                ? rawArgs.filesModified.map(String)
-                : [],
-              remainingWork: rawArgs.remainingWork ? String(rawArgs.remainingWork) : '',
-              implementationDecisions: rawArgs.implementationDecisions
-                ? String(rawArgs.implementationDecisions)
-                : '',
-              knownIssues: rawArgs.knownIssues ? String(rawArgs.knownIssues) : '',
-            }
-          );
-          result = { handoff };
-          break;
-        }
-
-        case 'submit_task_completion': {
-          const taskId = String(rawArgs.taskId || '');
-          const summary = String(
-            rawArgs.summary || rawArgs.completionSummary || 'Task completed via MCP'
-          );
-          const filesModified = Array.isArray(rawArgs.filesModified)
-            ? rawArgs.filesModified.map(String)
-            : [];
-          const currentTask = this.taskRepo.findById(workspaceId, taskId);
-          if (currentTask && (currentTask.status === 'Backlog' || currentTask.status === 'Ready')) {
-            this.taskService.transitionStatus(
-              workspaceId,
-              taskId,
-              { agentId },
-              'In Progress',
-              'Started via MCP task completion flow'
-            );
-          }
-          const updated = this.taskService.transitionStatus(
-            workspaceId,
-            taskId,
-            { agentId },
-            'Completed',
-            `${summary}${filesModified.length > 0 ? ` (Files: ${filesModified.join(', ')})` : ''}`
-          );
-          if (agentId) {
-            const claims = this.fileClaimRepo.listByWorkspace(workspaceId, {
-              agentId,
-              status: 'active',
-            });
-            for (const c of claims) {
-              if (c.task_id === taskId) {
-                try {
-                  this.fileClaimService.releaseClaim(workspaceId, c.id, { agentId });
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          }
-          result = { task: updated, completed: true };
-          break;
-        }
-
-        case 'report_blocker': {
-          const taskId = String(rawArgs.taskId || '');
-          const blockerDescription = String(rawArgs.blockerDescription || 'Blocker reported');
-          const updated = this.taskService.transitionStatus(
-            workspaceId,
-            taskId,
-            { agentId },
-            'Blocked',
-            `BLOCKER: ${blockerDescription}`
-          );
-          const senderAgentId = agentId || this.getDefaultAgentId(workspaceId);
-          this.coordService.sendMessage(
-            workspaceId,
-            { agentId: senderAgentId },
-            {
-              projectId: updated.projectId,
-              taskId,
-              messageType: 'broadcast',
-              content: `[BLOCKER REPORTED on "${updated.title}"] ${blockerDescription}`,
-            }
-          );
-          result = { task: updated, blocked: true };
-          break;
-        }
-
-        default:
-          throw new AppError(400, 'UNKNOWN_MCP_TOOL', `Unknown MCP tool: ${toolName}`);
+      if (!Object.hasOwn(TOOL_ARGS, toolName)) {
+        throw new AppError(400, 'UNKNOWN_MCP_TOOL', `Unknown MCP tool: ${toolName}`);
       }
-
-      this.recordMcpAuditLog({
-        workspaceId,
-        agentId: agentId ?? null,
-        toolName,
-        argumentsJson: JSON.stringify(redactObject(rawArgs)),
-        resultSummary: JSON.stringify(redactObject(result)).slice(0, 500),
-        status: 'success',
-        createdAt: nowIso,
-      });
-
+      const name = toolName as ToolName;
+      const parsed = TOOL_ARGS[name].safeParse(rawArgs);
+      if (!parsed.success) {
+        const problems = parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`);
+        throw new AppError(400, 'INVALID_INPUT', problems.join('; '));
+      }
+      const result = this.run(name, parsed.data, actor.workspaceId, agentId);
+      this.recordAudit(actor.workspaceId, agentId, toolName, rawArgs, JSON.stringify(redactObject(result)), 'success');
       return result;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.recordMcpAuditLog({
-        workspaceId,
-        agentId: agentId ?? null,
+      this.recordAudit(
+        actor.workspaceId,
+        agentId,
         toolName,
-        argumentsJson: JSON.stringify(redactObject(rawArgs)),
-        resultSummary: errMsg,
-        status: 'error',
-        createdAt: nowIso,
-      });
+        rawArgs,
+        err instanceof Error ? err.message : String(err),
+        'error'
+      );
       throw err;
     }
   }
 
-  public handleJsonRpcRequest(
-    rpcBody: {
-      jsonrpc?: string;
-      id?: string | number | null;
-      method?: string;
-      params?: Record<string, unknown>;
-    },
-    actorContext: McpActorContext
-  ): Record<string, unknown> {
-    const id = rpcBody.id ?? null;
-    const method = rpcBody.method || '';
-    const params = rpcBody.params || {};
+  private run(name: ToolName, input: unknown, workspaceId: string, agentId: string | null): Record<string, unknown> {
+    const args = <T extends ToolName>(_tool: T): ToolArgs<T> => input as ToolArgs<T>;
+    const self = (): string => {
+      if (!agentId) throw new AppError(400, 'INVALID_INPUT', 'Choose which agent is making this call.');
+      return agentId;
+    };
 
-    try {
-      if (method === 'initialize') {
+    switch (name) {
+      case 'get_task_context':
+        return this.taskService.getTaskWithContext(workspaceId, args(name).taskId, { agentId: self() });
+
+      case 'get_project_context': {
+        const { projectId } = args(name);
+        const project = this.projectRepo.findById(workspaceId, projectId);
+        if (!project) throw new AppError(404, 'NOT_FOUND', 'Project not found.');
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: '2025-03-26',
-            serverInfo: {
-              name: 'devrelay-mcp-server',
-              version: '2.0.0',
-            },
-            capabilities: {
-              tools: { listChanged: false },
-            },
-          },
+          project: mapProjectRow(project),
+          tasks: this.taskService.listTasks(workspaceId, { agentId: self() }, { projectId }),
+          activeClaims: this.fileClaimService.listClaims(workspaceId, { agentId: self() }, { projectId, status: 'active' }),
         };
       }
 
-      if (method === 'notifications/initialized' || method === 'ping') {
+      case 'get_assigned_tasks': {
+        const { projectId, status } = args(name);
+        const filters = { projectId: projectId ?? undefined, status: status ?? undefined };
+        const actor = { agentId: self() };
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {},
+          tasks: this.taskService.listTasks(workspaceId, actor, { ...filters, assignedAgentId: self() }),
+          available: this.taskService
+            .listTasks(workspaceId, actor, { projectId: filters.projectId, status: 'Ready' })
+            .filter((task) => !task.assignedAgentId && !task.isBlockedByDependencies),
         };
       }
 
-      if (method === 'tools/list') {
+      case 'update_task_status': {
+        const { taskId, status, note } = args(name);
+        return { task: this.taskService.transitionStatus(workspaceId, taskId, { agentId: self() }, status, note) };
+      }
+
+      case 'claim_file':
+        return this.fileClaimService.claimFile(workspaceId, self(), args(name));
+
+      case 'renew_file_claim': {
+        const { claimId, leaseSeconds } = args(name);
+        return { claim: this.fileClaimService.renewClaim(workspaceId, claimId, { agentId: self() }, leaseSeconds) };
+      }
+
+      case 'release_file_claim':
+        return { claim: this.fileClaimService.releaseClaim(workspaceId, args(name).claimId, { agentId: self() }) };
+
+      case 'get_active_file_claims':
         return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            tools: DEVRELAY_MCP_TOOLS,
-          },
+          claims: this.fileClaimService.listClaims(
+            workspaceId,
+            { agentId: self() },
+            { projectId: args(name).projectId ?? undefined, status: 'active' }
+          ),
+        };
+
+      case 'send_agent_message':
+        return { message: this.coordService.sendMessage(workspaceId, { agentId: self() }, args(name)) };
+
+      case 'get_agent_messages': {
+        const { projectId, taskId } = args(name);
+        const reader = { agentId: self() };
+        const messages = this.coordService.listMessages(workspaceId, reader, {
+          projectId: projectId ?? undefined,
+          taskId: taskId ?? undefined,
+          limit: 30,
+        });
+        // Reading them through the tool is what marks an agent's messages as read.
+        for (const message of messages) {
+          if (!message.isRead) this.coordService.markMessageRead(workspaceId, message.id, reader);
+        }
+        return { messages };
+      }
+
+      case 'create_handoff': {
+        const { taskId, ...handoff } = args(name);
+        return { handoff: this.coordService.createHandoff(workspaceId, taskId, self(), handoff) };
+      }
+
+      case 'submit_task_completion': {
+        const { taskId, summary, filesModified } = args(name);
+        const actor = { agentId: self() };
+        const current = this.taskRepo.findById(workspaceId, taskId);
+        if (!current) throw new AppError(404, 'NOT_FOUND', 'Task not found in workspace.');
+        if (!isValidTaskStatusTransition(current.status, 'Completed')) {
+          this.taskService.transitionStatus(workspaceId, taskId, actor, 'In Progress');
+        }
+        const note = filesModified?.length ? `${summary}\nChanged files: ${filesModified.join(', ')}` : summary;
+        return {
+          task: this.taskService.transitionStatus(workspaceId, taskId, actor, 'Completed', note),
+          completed: true,
         };
       }
 
-      if (method === 'tools/call') {
-        const toolName = String(params.name || '');
-        const toolArgs =
-          params.arguments && typeof params.arguments === 'object'
-            ? (params.arguments as Record<string, unknown>)
-            : {};
-        const output = this.executeTool(toolName, toolArgs, actorContext);
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(output, null, 2),
-              },
-            ],
-            isError: false,
-          },
-        };
+      case 'report_blocker': {
+        const { taskId, blockerDescription } = args(name);
+        const actor = { agentId: self() };
+        const task = this.taskService.transitionStatus(workspaceId, taskId, actor, 'Blocked', blockerDescription);
+        this.coordService.sendMessage(workspaceId, actor, {
+          projectId: task.projectId,
+          taskId,
+          content: `"${task.title}" is blocked: ${blockerDescription}`,
+        });
+        return { task, blocked: true };
       }
-
-      return {
-        jsonrpc: '2.0',
-        id,
-        error: {
-          code: -32601,
-          message: `Method not found: ${method}`,
-        },
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ error: msg }),
-            },
-          ],
-          isError: true,
-        },
-      };
     }
   }
 
+  /** Answers one JSON-RPC message. Notifications have no id and get no answer. */
+  public handleJsonRpcRequest(body: JsonRpcRequest, actor: McpActorContext): Record<string, unknown> | null {
+    if (!body || typeof body !== 'object' || typeof body.method !== 'string') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } };
+    }
+    if (body.id === undefined || body.id === null) return null;
+    const reply = (result: Record<string, unknown>) => ({ jsonrpc: '2.0', id: body.id, result });
+    const params = body.params ?? {};
+
+    switch (body.method) {
+      case 'initialize': {
+        const requested = String(params.protocolVersion ?? '');
+        return reply({
+          protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
+          serverInfo: { name: 'devrelay-mcp-server', version: APP_VERSION },
+          capabilities: { tools: { listChanged: false } },
+          instructions:
+            'Claim a file before you edit it, respect files other agents hold, and hand over or complete the task when you stop.',
+        });
+      }
+      case 'ping':
+        return reply({});
+      case 'tools/list':
+        return reply({ tools: DEVRELAY_MCP_TOOLS });
+      case 'tools/call': {
+        const toolArgs =
+          params.arguments && typeof params.arguments === 'object' ? (params.arguments as Record<string, unknown>) : {};
+        try {
+          const output = this.executeTool(String(params.name ?? ''), toolArgs, actor);
+          return reply({ content: [{ type: 'text', text: JSON.stringify(output, null, 2) }], isError: false });
+        } catch (err) {
+          const error =
+            err instanceof AppError
+              ? { error: err.message, code: err.code, ...(err.details ? { details: err.details } : {}) }
+              : { error: 'DevRelay could not finish this call.' };
+          return reply({ content: [{ type: 'text', text: JSON.stringify(error) }], isError: true });
+        }
+      }
+      default:
+        return { jsonrpc: '2.0', id: body.id, error: { code: -32601, message: `Method not found: ${body.method}` } };
+    }
+  }
+
+  /** Adds DevRelay to a CLI's own MCP settings, so the CLI can act as the chosen agent. */
   public async registerWithProviderCli(
     workspaceId: string,
+    userId: string,
     providerId: ProviderId,
+    agentId: string,
     serverUrl: string
-  ): Promise<{
-    registered: boolean;
-    providerId: ProviderId;
-    message: string;
-    output: string;
-    commandExecuted: string;
-    configPath?: string;
-    backupPath?: string;
-  }> {
-    const provider = await this.providerRegistry.detectAndVerifyProvider(providerId);
-    if (!provider.installed || !provider.executablePath) {
-      throw new AppError(400, 'PROVIDER_NOT_INSTALLED', `${provider.name} is not installed.`);
+  ): Promise<{ registered: true; providerId: ProviderId; message: string; command: string; backupPath: string | null }> {
+    const executable = await this.providerRegistry.requireExecutable(providerId);
+    const configPath =
+      providerId === 'google-antigravity-cli'
+        ? path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json')
+        : path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+    let backupPath: string | null = null;
+    if (fs.existsSync(configPath)) {
+      backupPath = `${configPath}.devrelay-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`;
+      fs.copyFileSync(configPath, backupPath);
     }
 
-    if (providerId === 'google-antigravity-cli') {
-      // Backup existing ~/.gemini/config/mcp_config.json if present
-      const mcpConfigPath = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
-      let backupPath: string | undefined;
-      if (fs.existsSync(mcpConfigPath)) {
-        backupPath = `${mcpConfigPath}.devrelay.bak`;
-        fs.copyFileSync(mcpConfigPath, backupPath);
-      }
-
-      const cmdArgs = ['mcp', 'add', '--type', 'http', 'devrelay', serverUrl];
-      const res = await runProcessCapture(provider.executablePath, cmdArgs, {
-        timeoutMs: 8000,
-      });
-      if (res.exitCode !== 0) {
-        throw new AppError(
-          500,
-          'MCP_REGISTER_FAILED',
-          `agy mcp add failed: ${res.stderr || res.stdout}`
-        );
-      }
-
-      await this.providerRegistry.detectAndVerifyProvider('google-antigravity-cli');
-      const msg = `Registered 'devrelay' Streamable HTTP MCP server (${serverUrl}) with Google Antigravity CLI.`;
-      return {
-        registered: true,
-        providerId,
-        message: msg,
-        output: (res.stdout || res.stderr || msg).trim(),
-        commandExecuted: `${provider.executable} ${cmdArgs.join(' ')}`,
-        configPath: mcpConfigPath,
-        backupPath,
-      };
-    }
-
-    // openai-codex-cli
-    const codexConfigPath = path.join(os.homedir(), '.codex', 'config.toml');
-    const cmdArgs = ['mcp', 'add', 'devrelay', '--url', serverUrl];
-    const res = await runProcessCapture(provider.executablePath, cmdArgs, {
-      timeoutMs: 8000,
+    const { apiKey, rawApiKey } = this.agentService.createApiKey(workspaceId, userId, {
+      name: providerId === 'google-antigravity-cli' ? 'Antigravity CLI' : 'Codex CLI',
+      agentId,
     });
-    if (res.exitCode !== 0) {
+    // Codex reads the key from the environment, which DevRelay sets for each run it starts.
+    const args =
+      providerId === 'google-antigravity-cli'
+        ? ['mcp', 'add', '--type', 'http', '--header', `Authorization: Bearer ${rawApiKey}`, 'devrelay', serverUrl]
+        : ['mcp', 'add', 'devrelay', '--url', serverUrl, '--bearer-token-env-var', 'DEVRELAY_AGENT_API_KEY'];
+    const result = await runProcessCapture(executable, args, { timeoutMs: 15_000 });
+    if (result.exitCode !== 0 || providerId === 'openai-codex-cli') {
+      this.agentService.revokeApiKey(workspaceId, apiKey.id, userId);
+    }
+    if (result.exitCode !== 0) {
       throw new AppError(
-        500,
+        502,
         'MCP_REGISTER_FAILED',
-        `codex mcp add failed: ${res.stderr || res.stdout}`
+        `The CLI refused the change: ${(result.stderr || result.stdout || result.error || 'no reason given').trim().slice(0, 500)}`
       );
     }
 
-    await this.providerRegistry.detectAndVerifyProvider('openai-codex-cli');
-    const msg = `Registered 'devrelay' MCP server (${serverUrl}) with OpenAI Codex CLI.`;
+    await this.providerRegistry.detectAndVerifyProvider(providerId);
     return {
       registered: true,
       providerId,
-      message: msg,
-      output: (res.stdout || res.stderr || msg).trim(),
-      commandExecuted: `${provider.executable} ${cmdArgs.join(' ')}`,
-      configPath: codexConfigPath,
+      message:
+        providerId === 'google-antigravity-cli'
+          ? `Antigravity can now use DevRelay as ${apiKey.agentDisplayName ?? 'this agent'}.`
+          : 'Codex can now use DevRelay in the runs you start here.',
+      command: `${path.basename(executable)} ${args.map((arg) => arg.replace(rawApiKey, '<key>')).join(' ')}`,
+      backupPath,
     };
   }
 
   public listAuditLogs(workspaceId: string, limit = 40) {
-    return this.db.all<{
-      id: string;
-      workspace_id: string;
-      agent_id: string | null;
-      tool_name: string;
-      arguments_json: string;
-      result_summary: string;
-      status: 'success' | 'error';
-      created_at: string;
-    }>(
-      `SELECT * FROM mcp_audit_logs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?`,
-      workspaceId,
-      limit
-    ).map((r) => {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(r.arguments_json || '{}') as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
-      return {
-        id: r.id,
-        workspaceId: r.workspace_id,
-        agentId: r.agent_id,
-        toolName: r.tool_name,
-        arguments: parsedArgs,
-        requestPayload: parsedArgs,
-        resultSummary: r.result_summary,
-        responseSummary: r.result_summary,
-        status: r.status,
-        responseStatus: r.status,
-        createdAt: r.created_at,
-      };
-    });
+    return this.db
+      .all<{
+        id: string;
+        workspace_id: string;
+        agent_id: string | null;
+        agent_name: string | null;
+        tool_name: string;
+        arguments_json: string;
+        result_summary: string;
+        status: 'success' | 'error';
+        created_at: string;
+      }>(
+        `SELECT l.*, a.display_name AS agent_name FROM mcp_audit_logs l
+         LEFT JOIN agents a ON a.id = l.agent_id
+         WHERE l.workspace_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
+        workspaceId,
+        limit
+      )
+      .map((row) => ({
+        id: row.id,
+        workspaceId: row.workspace_id,
+        agentId: row.agent_id,
+        agentName: row.agent_name,
+        toolName: row.tool_name,
+        arguments: JSON.parse(row.arguments_json || '{}') as Record<string, unknown>,
+        resultSummary: row.result_summary,
+        status: row.status,
+        createdAt: row.created_at,
+      }));
   }
 
-  private getDefaultAgentId(workspaceId: string): string {
-    const firstAgent = this.db.get<{ id: string }>(
-      `SELECT id FROM agents WHERE workspace_id = ? ORDER BY registered_at ASC LIMIT 1`,
-      workspaceId
-    );
-    if (firstAgent) return firstAgent.id;
-
-    // Create a default MCP bridge agent in this workspace if none exists yet
-    const nowIso = new Date().toISOString();
-    const id = newId('agt');
+  private recordAudit(
+    workspaceId: string,
+    agentId: string | null,
+    toolName: string,
+    args: Record<string, unknown>,
+    summary: string,
+    status: 'success' | 'error'
+  ): void {
+    // An id that belongs to no agent must not stop the refusal itself from being logged.
+    const known = agentId && this.db.get('SELECT 1 FROM agents WHERE id = ?', agentId) ? agentId : null;
+    const argsJson = redactSensitiveText(JSON.stringify(redactObject(args)));
     this.db.run(
-      `INSERT INTO agents (
-        id, workspace_id, project_id, display_name, agent_type, provider_id, role_description,
-        capabilities, status, current_task_id, last_heartbeat_at, connection_info, is_demo,
-        registered_at, updated_at
-      ) VALUES (?, ?, NULL, 'DevRelay MCP Agent', 'mcp-client', 'google-antigravity-cli', 'MCP Tool Coordinator', '["mcp"]', 'Online', NULL, ?, '{}', 0, ?, ?)`,
-      id,
+      `INSERT INTO mcp_audit_logs (id, workspace_id, agent_id, tool_name, arguments_json, result_summary, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      newId('mcp'),
       workspaceId,
-      nowIso,
-      nowIso,
-      nowIso
+      known,
+      toolName.slice(0, 100),
+      argsJson.length > 10_000 ? JSON.stringify({ note: 'Too long to keep.' }) : argsJson,
+      redactSensitiveText(summary).slice(0, 500),
+      status,
+      new Date().toISOString()
     );
-    return id;
-  }
-
-  private recordMcpAuditLog(entry: {
-    workspaceId: string;
-    agentId: string | null;
-    toolName: string;
-    argumentsJson: string;
-    resultSummary: string;
-    status: 'success' | 'error';
-    createdAt: string;
-  }): void {
-    try {
-      this.db.run(
-        `INSERT INTO mcp_audit_logs (
-          id, workspace_id, agent_id, tool_name, arguments_json, result_summary, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        newId('mcp'),
-        entry.workspaceId,
-        entry.agentId,
-        entry.toolName,
-        redactSensitiveText(entry.argumentsJson),
-        redactSensitiveText(entry.resultSummary),
-        entry.status,
-        entry.createdAt
-      );
-    } catch {
-      // ignore audit logging failure
-    }
   }
 }

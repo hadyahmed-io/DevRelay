@@ -15,6 +15,7 @@ import { AgentRepository } from '../repositories/agent-repository';
 import { ProjectRepository } from '../repositories/project-repository';
 import { WorkspaceService } from './workspace-service';
 import { ActivityService } from './activity-service';
+import { TaskService } from './task-service';
 import { MessageType, TaskStatus } from '../validation/schemas';
 import { AppError } from '../utils/errors';
 import { newId } from '../utils/crypto';
@@ -26,6 +27,7 @@ export class CoordinationService {
   private readonly projectRepo: ProjectRepository;
   private readonly workspaceService: WorkspaceService;
   private readonly activityService: ActivityService;
+  private readonly tasks: TaskService;
 
   constructor(private readonly db: AppDatabase) {
     this.coordRepo = new CoordinationRepository(db);
@@ -34,6 +36,13 @@ export class CoordinationService {
     this.projectRepo = new ProjectRepository(db);
     this.workspaceService = new WorkspaceService(db);
     this.activityService = new ActivityService(db);
+    this.tasks = new TaskService(db);
+  }
+
+  private isMember(workspaceId: string, userId: string): boolean {
+    return Boolean(
+      this.db.get('SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?', workspaceId, userId)
+    );
   }
 
   // Messaging
@@ -53,7 +62,7 @@ export class CoordinationService {
     if (actor.userId) {
       this.workspaceService.requireMembership(workspaceId, actor.userId, 'Viewer');
     }
-    return this.coordRepo.listMessages(workspaceId, filters).map(mapMessageRow);
+    return this.coordRepo.listMessages(workspaceId, actor, filters).map(mapMessageRow);
   }
 
   public sendMessage(
@@ -99,9 +108,18 @@ export class CoordinationService {
       }
     }
 
+    if (input.recipientUserId && !this.isMember(workspaceId, input.recipientUserId)) {
+      throw new AppError(404, 'NOT_FOUND', 'That person is not a member of this workspace.');
+    }
+    if (input.recipientUserId && input.recipientAgentId) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Send the message to a person or an agent, not both.');
+    }
+
     const nowIso = new Date().toISOString();
+    const toOne = Boolean(input.recipientAgentId || input.recipientUserId);
+    // The type follows from who receives it, so a private message can never be labelled a broadcast.
     const messageType: MessageType =
-      input.messageType ?? (input.taskId ? 'task' : input.recipientAgentId ? 'direct' : 'broadcast');
+      input.taskId && input.messageType !== 'direct' ? 'task' : toOne ? 'direct' : 'broadcast';
 
     const row = this.coordRepo.createMessage({
       id: newId('msg'),
@@ -124,7 +142,7 @@ export class CoordinationService {
 
     const dto = mapMessageRow(row);
     const senderLabel = dto.senderAgentName || dto.senderUserName || 'System';
-    const recipientLabel = dto.recipientAgentName || dto.recipientUserName || 'All Project Agents';
+    const recipientLabel = dto.recipientAgentName || dto.recipientUserName || 'everyone';
 
     this.activityService.recordEvent({
       workspaceId,
@@ -133,9 +151,10 @@ export class CoordinationService {
       agentId: dto.senderAgentId ?? dto.recipientAgentId,
       userId: dto.senderUserId,
       eventType: 'message.created',
-      title: `${senderLabel} sent ${dto.messageType} message to ${recipientLabel}`,
-      description: dto.content.slice(0, 140),
-      metadata: { message: dto },
+      title: `${senderLabel} sent a message to ${recipientLabel}`,
+      // Text sent to one person stays between the two of them.
+      description: dto.recipientUserId ? '' : dto.content.slice(0, 140),
+      metadata: { messageId: dto.id },
     });
 
     if (dto.recipientAgentId) {
@@ -149,6 +168,20 @@ export class CoordinationService {
         metadata: { messageId: dto.id, taskId: dto.taskId },
       });
     }
+    if (dto.recipientUserId) {
+      this.activityService.notifyPeople(
+        'mentions',
+        {
+          workspaceId,
+          type: 'message.received',
+          title: `New message from ${senderLabel}`,
+          message: dto.content.slice(0, 140),
+          link: '/messages',
+          metadata: { messageId: dto.id },
+        },
+        { onlyUserId: dto.recipientUserId }
+      );
+    }
 
     return dto;
   }
@@ -161,7 +194,7 @@ export class CoordinationService {
     if (actor.userId) {
       this.workspaceService.requireMembership(workspaceId, actor.userId, 'Viewer');
     }
-    const updated = this.coordRepo.markMessageRead(workspaceId, messageId, new Date().toISOString());
+    const updated = this.coordRepo.markMessageRead(workspaceId, messageId, actor, new Date().toISOString());
     if (!updated) {
       throw new AppError(404, 'NOT_FOUND', 'Message not found in workspace.');
     }
@@ -172,7 +205,7 @@ export class CoordinationService {
     if (actor.userId) {
       this.workspaceService.requireMembership(workspaceId, actor.userId, 'Viewer');
     }
-    return this.coordRepo.markAllMessagesRead(workspaceId, new Date().toISOString(), actor.agentId);
+    return this.coordRepo.markAllMessagesRead(workspaceId, actor, new Date().toISOString());
   }
 
   // Handoffs
@@ -238,6 +271,23 @@ export class CoordinationService {
       throw new AppError(404, 'NOT_FOUND', 'Submitting agent not found in workspace.');
     }
 
+    if (task.status === 'Completed' || task.status === 'Cancelled') {
+      throw new AppError(
+        409,
+        'INVALID_STATUS_TRANSITION',
+        `"${task.title}" is ${task.status.toLowerCase()}. Reopen it before handing it over.`
+      );
+    }
+    if (task.assigned_agent_id && !this.tasks.isActiveAssignee(workspaceId, taskId, fromAgentId)) {
+      throw new AppError(403, 'FORBIDDEN', `${fromAgent.display_name} is not working on this task.`);
+    }
+    if (input.toAgentId === fromAgentId) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Hand the task to a different agent.');
+    }
+    if (input.nextTaskStatus === 'Completed' || input.nextTaskStatus === 'Cancelled') {
+      throw new AppError(400, 'VALIDATION_ERROR', 'A handoff passes work on, so the task has to stay open.');
+    }
+
     if (input.toAgentId) {
       const toAgent = this.agentRepo.findById(workspaceId, input.toAgentId);
       if (!toAgent) {
@@ -280,7 +330,10 @@ export class CoordinationService {
 
       const shouldTransfer = input.transferTaskOwnership ?? true;
       if (shouldTransfer) {
-        this.taskRepo.releaseActivePrimaryAssignments(workspaceId, taskId, 'transferred', nowIso);
+        // The previous owner lets go of its files so the next one can claim them.
+        this.tasks.transferFrom(workspaceId, taskId, [fromAgentId, task.assigned_agent_id ?? fromAgentId], {
+          userId: input.actorUserId,
+        });
 
         if (input.toAgentId) {
           this.taskRepo.createAssignment({
@@ -304,15 +357,6 @@ export class CoordinationService {
           status: nextStatus,
           updatedAt: nowIso,
         });
-
-        // Clear fromAgent's current_task_id if it was working on this task
-        if (fromAgent.current_task_id === taskId) {
-          this.agentRepo.updateAgent(workspaceId, fromAgentId, {
-            currentTaskId: null,
-            status: 'Idle',
-            updatedAt: nowIso,
-          });
-        }
       }
 
       // Also create a persistent handoff message in the conversation log
@@ -327,7 +371,9 @@ export class CoordinationService {
         recipient_agent_id: input.toAgentId ?? null,
         recipient_user_id: null,
         message_type: 'handoff',
-        content: `[Handoff v${version}] ${input.summary}\nNext steps: ${input.recommendedNextSteps || input.remainingWork || 'Ready for continuation.'}`,
+        content: [`Handoff ${version}: ${input.summary}`, input.recommendedNextSteps || input.remainingWork]
+          .filter(Boolean)
+          .join('\n'),
         metadata: JSON.stringify({ handoffId: handoff.id, version }),
         is_read: 0,
         read_at: null,
@@ -347,11 +393,11 @@ export class CoordinationService {
       agentId: dto.fromAgentId,
       userId: input.actorUserId ?? null,
       eventType: 'handoff.created',
-      title: `Agent "${dto.fromAgentName}" submitted Handoff v${dto.version} for "${dto.taskTitle}"`,
+      title: `${dto.fromAgentName} handed over "${dto.taskTitle}"`,
       description: dto.toAgentName
-        ? `Transferred to ${dto.toAgentName}: ${dto.summary}`
+        ? `To ${dto.toAgentName}: ${dto.summary}`
         : dto.summary,
-      metadata: { handoff: dto },
+      metadata: { handoffId: dto.id },
     });
 
     if (dto.toAgentId) {
@@ -365,6 +411,17 @@ export class CoordinationService {
         metadata: { handoffId: dto.id, taskId: dto.taskId, version: dto.version },
       });
     }
+    this.activityService.notifyPeople(
+      'handoffs',
+      {
+        workspaceId,
+        type: 'handoff.created',
+        title: `${dto.fromAgentName} handed over "${dto.taskTitle}"`,
+        message: dto.toAgentName ? `Next: ${dto.toAgentName}. ${dto.summary}` : dto.summary,
+        link: `/handoffs/${dto.id}`,
+      },
+      { exceptUserId: input.actorUserId }
+    );
 
     return dto;
   }
@@ -381,6 +438,18 @@ export class CoordinationService {
     const existing = this.coordRepo.findHandoffById(workspaceId, handoffId);
     if (!existing) {
       throw new AppError(404, 'NOT_FOUND', 'Handoff report not found in workspace.');
+    }
+    if (existing.status === 'acknowledged') {
+      return mapHandoffRow(existing);
+    }
+    if (existing.status !== 'pending') {
+      throw new AppError(409, 'CONFLICT', 'A newer handoff has replaced this one.');
+    }
+    if (actor.agentId && existing.to_agent_id && existing.to_agent_id !== actor.agentId) {
+      throw new AppError(403, 'FORBIDDEN', 'This handoff is addressed to another agent.');
+    }
+    if (actor.agentId && actor.agentId === existing.from_agent_id) {
+      throw new AppError(403, 'FORBIDDEN', 'The agent that wrote a handoff cannot acknowledge it.');
     }
 
     const nowIso = new Date().toISOString();
@@ -401,9 +470,9 @@ export class CoordinationService {
       agentId: actor.agentId ?? dto.toAgentId,
       userId: actor.userId ?? null,
       eventType: 'handoff.acknowledged',
-      title: `${ackLabel} acknowledged Handoff v${dto.version} on "${dto.taskTitle}"`,
+      title: `${ackLabel} accepted the handoff of "${dto.taskTitle}"`,
       description: dto.summary,
-      metadata: { handoff: dto },
+      metadata: { handoffId: dto.id },
     });
 
     return dto;
@@ -449,7 +518,9 @@ export class CoordinationService {
     if (actor.userId) {
       this.workspaceService.requireMembership(workspaceId, actor.userId, 'Viewer');
     }
-    this.coordRepo.markNotificationRead(workspaceId, notificationId, new Date().toISOString());
+    if (!this.coordRepo.markNotificationRead(workspaceId, notificationId, actor, new Date().toISOString())) {
+      throw new AppError(404, 'NOT_FOUND', 'Notification not found.');
+    }
   }
 
   public markAllNotificationsRead(

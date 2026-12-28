@@ -355,20 +355,23 @@ export class TaskRepository {
     );
   }
 
-  public releaseActivePrimaryAssignments(
+  /** Ends every active assignment on a task, or one agent's. */
+  public releaseAssignments(
     workspaceId: string,
     taskId: string,
     newStatus: 'transferred' | 'completed' | 'released',
-    nowIso: string
+    nowIso: string,
+    agentId?: string
   ): void {
     this.db.run(
-      `UPDATE task_assignments
-       SET status = ?, released_at = ?
-       WHERE workspace_id = ? AND task_id = ? AND status = 'active' AND role = 'primary'`,
+      `UPDATE task_assignments SET status = ?, released_at = ?
+       WHERE workspace_id = ? AND task_id = ? AND status = 'active' AND (? IS NULL OR agent_id = ?)`,
       newStatus,
       nowIso,
       workspaceId,
-      taskId
+      taskId,
+      agentId ?? null,
+      agentId ?? null
     );
   }
 

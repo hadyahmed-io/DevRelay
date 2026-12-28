@@ -1,204 +1,112 @@
-import React, { useCallback, useEffect } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useAppStore } from './stores/app-store';
-import { api, ApiClientError } from './services/api';
-import { WorkspaceLayout } from './layouts/WorkspaceLayout';
-import { AuthPage } from './pages/AuthPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { ProjectsPage } from './pages/ProjectsPage';
-import { TaskBoardPage } from './pages/TaskBoardPage';
-import { AgentsPage } from './pages/AgentsPage';
-import { ExecutionsPage } from './pages/ExecutionsPage';
-import { ProvidersPage } from './pages/ProvidersPage';
-import { RunnerMcpPage } from './pages/RunnerMcpPage';
-import { CoordinationPage } from './pages/CoordinationPage';
-import { FileClaimsPage } from './pages/FileClaimsPage';
-import { MessagesPage } from './pages/MessagesPage';
-import { HandoffsPage } from './pages/HandoffsPage';
-import { ActivityPage } from './pages/ActivityPage';
-import { AnalyticsPage } from './pages/AnalyticsPage';
-import { MembersPage } from './pages/MembersPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { ToastContainer } from './components/ui/ToastContainer';
-import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { Component, ReactNode, useEffect, useState } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
+import { ApiError, errorText, request } from './lib/api';
+import { queryClient } from './lib/data';
+import { useApp } from './lib/store';
+import type { User, Workspace } from './lib/types';
+import { Activity } from './pages/Activity';
+import { AgentPage, Agents } from './pages/Agents';
+import { Files } from './pages/Files';
+import { HandoffPage, Handoffs } from './pages/Handoffs';
+import { Messages } from './pages/Messages';
+import { Overview } from './pages/Overview';
+import { ProjectPage, Projects } from './pages/Projects';
+import { RunPage, Runs } from './pages/Runs';
+import { AppSettings, MemberSettings, Settings, WorkspaceSettings, YouSettings } from './pages/Settings';
+import { TaskPage } from './pages/TaskPage';
+import { Tasks } from './pages/Tasks';
+import { Tools } from './pages/Tools';
+import { Welcome } from './pages/Welcome';
+import { Shell } from './shell/Shell';
+import { Button, Toasts } from './ui/controls';
+import { Empty, Loading } from './ui/marks';
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
+/** Shows what went wrong instead of a blank page when a screen fails to draw. */
+class Guard extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <main className="alone" role="alert"><div className="empty"><h1>This page stopped working</h1><p>{this.state.error.message}</p><Button kind="solid" onClick={() => location.assign('/')}>Reload DevRelay</Button></div></main>
+    );
+  }
+}
 
-function isTauriDesktopEnv(): boolean {
-  if (typeof window === 'undefined') return false;
+type Session = { user: User; workspaces: Workspace[] };
+async function findSession(): Promise<Session | null> {
+  try {
+    return await request<Session>('GET', '/auth/me');
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 401) throw err;
+  }
+  // Inside the desktop window there is one person, who does not need a password.
+  return window.__DEVRELAY_DESKTOP__ ? request<Session>('POST', '/auth/desktop-bootstrap') : null;
+}
+
+function Gate() {
+  const { user, ready, workspaces } = useApp();
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setError('');
+    findSession().then(
+      (session) => { if (current) session ? useApp.getState().signedIn(session.user, session.workspaces) : useApp.getState().setReady(); },
+      (err) => { if (current) setError(errorText(err)); }
+    );
+    return () => { current = false; };
+  }, [attempt]);
+
+  if (!ready) {
+    return <main className="alone">{error ? <div className="empty" role="alert"><h1>DevRelay is not answering</h1><p>{error}</p><Button kind="solid" onClick={() => setAttempt(attempt + 1)}>Try again</Button></div> : <Loading what="DevRelay" />}</main>;
+  }
+  if (!user) return <Welcome />;
   return (
-    window.location.hostname === 'tauri.localhost' ||
-    window.location.port === '3001' ||
-    window.location.search.includes('desktop=1') ||
-    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+    <Routes>
+      <Route element={<Shell />}>
+        {workspaces.length === 0 ? <Route path="*" element={<Empty title="You are not in any workspace">Create one from the workspace menu at the top, or ask someone to add you.</Empty>} /> : <>
+          <Route index element={<Overview />} />
+          <Route path="tasks" element={<Tasks />} /><Route path="tasks/:id" element={<TaskPage />} />
+          <Route path="runs" element={<Runs />} /><Route path="runs/:id" element={<RunPage />} />
+          <Route path="agents" element={<Agents />} /><Route path="agents/:id" element={<AgentPage />} />
+          <Route path="files" element={<Files />} />
+          <Route path="handoffs" element={<Handoffs />} /><Route path="handoffs/:id" element={<HandoffPage />} />
+          <Route path="messages" element={<Messages />} />
+          <Route path="projects" element={<Projects />} /><Route path="projects/:id" element={<ProjectPage />} />
+          <Route path="activity" element={<Activity />} /><Route path="tools" element={<Tools />} />
+          <Route path="settings" element={<Settings />}><Route index element={<YouSettings />} /><Route path="workspace" element={<WorkspaceSettings />} /><Route path="members" element={<MemberSettings />} /><Route path="app" element={<AppSettings />} /></Route>
+          {/* Addresses from earlier versions. */}
+          {[['executions', '/runs'], ['providers', '/tools'], ['runner', '/tools'], ['mcp', '/tools'], ['analytics', '/activity'], ['members', '/settings/members'], ['file-claims', '/files'], ['coordination', '/'], ['login', '/'], ['register', '/'], ['dashboard', '/']].map(([from, to]) => <Route key={from} path={from} element={<Navigate to={to} replace />} />)}
+          <Route path="executions/:id" element={<OldRun />} />
+          <Route path="*" element={<Empty title="There is no page here" action={<Link className="btn btn-plain" to="/">Go to the overview</Link>} />} />
+        </>}
+      </Route>
+    </Routes>
   );
 }
 
-const ProtectedRoutes: React.FC = () => {
-  const user = useAppStore((s) => s.user);
-  const authChecked = useAppStore((s) => s.authChecked);
-
-  if (!authChecked) {
-    return (
-      <div className="min-h-screen bg-[#0B0D12] flex items-center justify-center text-xs font-mono text-slate-400">
-        <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-[#11151E] border border-slate-800/90">
-          <span className="w-2 h-2 rounded-full bg-indigo-400 animate-ping" />
-          <span>Initializing DevRelay Desktop Control Center...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <Navigate to="/login" replace />;
-  }
-
-  return <WorkspaceLayout />;
-};
-
-export const AppRoutes: React.FC = () => {
-  const user = useAppStore((s) => s.user);
-  const backendStatus = useAppStore((s) => s.backendStatus);
-  const setAuth = useAppStore((s) => s.setAuth);
-  const clearAuth = useAppStore((s) => s.clearAuth);
-  const setAuthChecked = useAppStore((s) => s.setAuthChecked);
-
-  const bootstrapSession = useCallback(async () => {
-    try {
-      const res = await api.getMe();
-      setAuth(res.user, res.sessionToken, res.workspaces);
-      return;
-    } catch (err) {
-      const isTauri = isTauriDesktopEnv();
-      const isNetworkFailure = err instanceof ApiClientError && err.statusCode === 0;
-
-      if (isTauri || isNetworkFailure) {
-        try {
-          const desktopRes = await api.desktopBootstrap();
-          setAuth(desktopRes.user, desktopRes.sessionToken, desktopRes.workspaces);
-          return;
-        } catch (bootstrapErr) {
-          const stillUnreachable =
-            bootstrapErr instanceof ApiClientError && bootstrapErr.statusCode === 0;
-
-          if (isTauri || stillUnreachable) {
-            // Never render a blank screen or dead login redirect when backend is unavailable.
-            // Mount the full application shell with an offline session placeholder so the user
-            // sees the navigation, status bar, and actionable Backend Connection Banner.
-            const currentUser = useAppStore.getState().user;
-            if (!currentUser) {
-              const nowIso = new Date().toISOString();
-              setAuth(
-                {
-                  id: 'usr_desktop_offline',
-                  name: 'Desktop Operator',
-                  email: 'local@devrelay.desktop',
-                  avatarColor: '#5E6AD2',
-                  notificationPreferences: {},
-                  createdAt: nowIso,
-                  updatedAt: nowIso,
-                },
-                null,
-                [
-                  {
-                    id: 'ws_desktop_offline',
-                    name: 'Local Desktop Workspace',
-                    slug: 'local-desktop',
-                    description: 'Waiting for local DevRelay backend at 127.0.0.1:3001',
-                    isDemo: false,
-                    status: 'active',
-                    heartbeatTimeoutSeconds: 90,
-                    defaultClaimLeaseSeconds: 1800,
-                    createdBy: 'usr_desktop_offline',
-                    role: 'Owner',
-                    createdAt: nowIso,
-                    updatedAt: nowIso,
-                  },
-                ]
-              );
-            } else {
-              setAuthChecked(true);
-            }
-            return;
-          }
-        }
-      }
-
-      clearAuth();
-      setAuthChecked(true);
-    }
-  }, [setAuth, clearAuth, setAuthChecked]);
-
+function OldRun() {
+  return <Navigate to={`/runs/${useParams().id}`} replace />;
+}
+function PageStart() {
+  const { pathname } = useLocation();
   useEffect(() => {
-    void bootstrapSession();
-  }, [bootstrapSession]);
+    window.scrollTo(0, 0);
+    const timer = setTimeout(() => {
+      const heading = document.querySelector('#content h1')?.textContent;
+      document.title = heading ? `${heading} | DevRelay` : 'DevRelay';
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [pathname]);
+  return null;
+}
 
-  // Auto-recover session when backend transitions from unreachable to online
-  useEffect(() => {
-    if (backendStatus !== 'unreachable' && user?.id !== 'usr_desktop_offline') {
-      return;
-    }
-    const timer = setInterval(async () => {
-      try {
-        const desktopRes = await api.desktopBootstrap();
-        setAuth(desktopRes.user, desktopRes.sessionToken, desktopRes.workspaces);
-        queryClient.invalidateQueries();
-      } catch {
-        // Backend still unreachable; keep polling quietly
-      }
-    }, 3500);
-    return () => clearInterval(timer);
-  }, [backendStatus, user?.id, setAuth]);
-
+export function App() {
   return (
-    <>
-      <Routes>
-        <Route
-          path="/login"
-          element={user ? <Navigate to="/dashboard" replace /> : <AuthPage />}
-        />
-        <Route element={<ProtectedRoutes />}>
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="/tasks" element={<TaskBoardPage />} />
-          <Route path="/agents" element={<AgentsPage />} />
-          <Route path="/executions" element={<ExecutionsPage />} />
-          <Route path="/providers" element={<ProvidersPage />} />
-          <Route path="/runner-mcp" element={<RunnerMcpPage />} />
-          <Route path="/coordination" element={<CoordinationPage />} />
-          <Route path="/file-claims" element={<FileClaimsPage />} />
-          <Route path="/messages" element={<MessagesPage />} />
-          <Route path="/handoffs" element={<HandoffsPage />} />
-          <Route path="/activity" element={<ActivityPage />} />
-          <Route path="/analytics" element={<AnalyticsPage />} />
-          <Route path="/members" element={<MembersPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-        </Route>
-        <Route path="*" element={<Navigate to={user ? '/dashboard' : '/login'} replace />} />
-      </Routes>
-      <ToastContainer />
-    </>
+    <Guard><QueryClientProvider client={queryClient}><BrowserRouter><PageStart /><Gate /><Toasts /></BrowserRouter></QueryClientProvider></Guard>
   );
-};
-
-export const App: React.FC = () => {
-  return (
-    <ErrorBoundary scope="root">
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <AppRoutes />
-        </BrowserRouter>
-      </QueryClientProvider>
-    </ErrorBoundary>
-  );
-};
-
-export default App;
+}

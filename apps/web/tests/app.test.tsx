@@ -1,210 +1,128 @@
 // @vitest-environment jsdom
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import '@testing-library/jest-dom/vitest';
-import http from 'node:http';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../../api/src/app';
 import { AppDatabase, setDb } from '../../api/src/db/database';
 import { runMigrations } from '../../api/src/db/migrator';
-import { createApp } from '../../api/src/app';
 import { App } from '../src/App';
-import { useAppStore } from '../src/stores/app-store';
+import { queryClient } from '../src/lib/data';
+import { useApp } from '../src/lib/store';
 
-describe('DevRelay Frontend Integration Tests (React + Real API)', () => {
-  let db: AppDatabase;
-  let server: http.Server;
-  let baseUrl: string;
-  const originalFetch = globalThis.fetch;
+/** The real pages talking to the real API; only cookies and the event stream are stood in for. */
+class SilentEvents {
+  onmessage = null;
+  addEventListener() {}
+  close() {}
+}
 
-  beforeEach(async () => {
-    db = new AppDatabase(':memory:');
-    runMigrations(db);
-    setDb(db);
-    const expressApp = createApp();
-    server = await new Promise<http.Server>((resolve) => {
-      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
-    });
-    const addr = server.address() as { port: number };
-    baseUrl = `http://127.0.0.1:${addr.port}`;
+let db: AppDatabase;
+let server: http.Server;
+const realFetch = globalThis.fetch;
 
-    // Route relative /api/* fetch calls from React components to the test HTTP server
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      if (typeof input === 'string' && input.startsWith('/')) {
-        return originalFetch(`${baseUrl}${input}`, init);
-      }
-      return originalFetch(input, init);
-    }) as typeof fetch;
-
-    localStorage.clear();
-    useAppStore.getState().clearAuth();
-    window.history.pushState({}, '', '/login');
+beforeEach(async () => {
+  db = new AppDatabase(':memory:');
+  runMigrations(db);
+  setDb(db);
+  server = await new Promise((resolve) => {
+    const s = createApp().listen(0, '127.0.0.1', () => resolve(s));
   });
-
-  afterEach(async () => {
-    cleanup();
-    globalThis.fetch = originalFetch;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    setDb(null);
-    db.close();
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let cookie = '';
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    const res = await realFetch(base + url, { ...init, headers: { ...(init.headers as object), ...(cookie ? { cookie } : {}) } });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return res;
   });
+  vi.stubGlobal('EventSource', SilentEvents);
+  window.scrollTo = () => undefined;
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  localStorage.clear();
+  queryClient.clear();
+  useApp.setState({ user: null, workspaces: [], workspaceId: '', ready: false, reachable: true, toasts: [] });
+  window.history.pushState({}, '', '/');
+});
 
-  it('renders the authentication page, handles invalid login errors, registers a developer, and shows the clean initial workspace dashboard', async () => {
+afterEach(async () => {
+  cleanup();
+  vi.unstubAllGlobals();
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+  setDb(null);
+  db.close();
+});
+
+async function createAccount(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: 'Create an account' }));
+  await user.type(screen.getByLabelText('Name'), 'Test Person');
+  await user.type(screen.getByLabelText('Email'), 'person@example.test');
+  await user.type(screen.getByLabelText('Password'), 'a-long-test-password');
+  await user.click(screen.getByRole('button', { name: 'Create account' }));
+  await screen.findByRole('heading', { name: 'Set up this workspace' });
+}
+
+describe('DevRelay pages with the real API', () => {
+  it('refuses a wrong password without signing anyone in', async () => {
     const user = userEvent.setup();
     render(<App />);
-
-    await waitFor(() => {
-      expect(
-        screen.getByText(/One development workspace\. Multiple agents\. Zero coordination chaos\./i)
-      ).toBeInTheDocument();
-    });
-
-    // Attempt invalid login first to verify error state rendering
-    await user.type(screen.getByLabelText(/Email Address/i), 'nonexistent@devrelay.dev');
-    await user.type(screen.getByLabelText(/Password/i), 'WrongPassword123!');
-    await user.click(screen.getByRole('button', { name: /Sign In to Workspace/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/Invalid email address or password/i);
-    });
-
-    // Switch to Create Account tab
-    await user.click(screen.getByRole('button', { name: /Create Account/i }));
-
-    await user.clear(screen.getByLabelText(/Email Address/i));
-    await user.clear(screen.getByLabelText(/Password/i));
-    await user.type(screen.getByLabelText(/Full Name/i), 'Sarah Connor');
-    await user.type(screen.getByLabelText(/Email Address/i), 'sarah@devrelay.dev');
-    await user.type(screen.getByLabelText(/Password/i), 'SecurePass123!');
-
-    await user.click(screen.getByRole('button', { name: /Create Account & Workspace/i }));
-
-    // Should redirect to /dashboard and display the clean initial workspace state
-    await waitFor(() => {
-      expect(screen.getByText(/Workspace Overview/i)).toBeInTheDocument();
-      expect(screen.getByText(/Clean Workspace Initialized/i)).toBeInTheDocument();
-    });
+    await user.type(await screen.findByLabelText('Email'), 'nobody@example.test');
+    await user.type(screen.getByLabelText('Password'), 'wrong-password');
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/password/i);
+    expect(useApp.getState().user).toBeNull();
   });
 
-  it('loads the Demo Workspace from the UI and navigates across Projects, Task Board (Kanban & Table), File Claims, and Handoffs', async () => {
-    const user = userEvent.setup();
+  it('says the server is not answering instead of inventing an offline account', async () => {
+    vi.stubGlobal('fetch', () => Promise.reject(new TypeError('failed')));
     render(<App />);
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Create Account/i })).toBeInTheDocument();
-    });
-
-    await user.click(screen.getByRole('button', { name: /Create Account/i }));
-    await user.type(screen.getByLabelText(/Full Name/i), 'Demo Explorer');
-    await user.type(screen.getByLabelText(/Email Address/i), 'explorer@devrelay.dev');
-    await user.type(screen.getByLabelText(/Password/i), 'SecurePass123!');
-    await user.click(screen.getByRole('button', { name: /Create Account & Workspace/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Clean Workspace Initialized/i)).toBeInTheDocument();
-    });
-
-    // Click Load Demo Workspace
-    const loadDemoButtons = screen.getAllByRole('button', { name: /Load Demo Workspace/i });
-    await user.click(loadDemoButtons[0]);
-
-    await waitFor(() => {
-      expect(screen.getAllByText(/Demo Agent Alpha/i).length).toBeGreaterThan(0);
-      expect(screen.getAllByText(/src\/api\/users\.ts/i).length).toBeGreaterThan(0);
-    });
-
-    const sidebarNav = screen.getByRole('navigation', { name: /Main Navigation/i });
-
-    // Navigate to Task Board
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Task Board$/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Task Coordination Board/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/Implement user profile & role management endpoints/i)
-      ).toBeInTheDocument();
-    });
-
-    // Toggle to Table View on Task Board
-    await user.click(screen.getByRole('button', { name: /^Table$/i }));
-    await waitFor(() => {
-      expect(
-        screen.getByText(/Implement user profile & role management endpoints/i)
-      ).toBeInTheDocument();
-    });
-
-    // Navigate to Coordination Hub (File Claims, Messages, Handoffs)
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Coordination Hub$/i }));
-    await waitFor(() => {
-      expect(screen.getAllByText(/src\/api\/users\.ts/i).length).toBeGreaterThan(0);
-    });
-
-    // Navigate to Executions Monitor
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Executions$/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Execution Monitor & Process Stream/i)).toBeInTheDocument();
-    });
-
-    // Navigate to Providers and verify both CLI provider cards render completely without crashing
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Providers$/i }));
-    await waitFor(
-      () => {
-        expect(screen.getByText(/AI Coding Agent Providers/i)).toBeInTheDocument();
-        expect(
-          screen.getByTestId('provider-card-google-antigravity-cli')
-        ).toBeInTheDocument();
-        expect(
-          screen.getByTestId('provider-card-openai-codex-cli')
-        ).toBeInTheDocument();
-      },
-      { timeout: 12000 }
-    );
-
-    // Navigate to Runner & MCP and verify 13 MCP tools render with honest invocation counts
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Runner & MCP$/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Local Agent Runner & DevRelay MCP Server/i)).toBeInTheDocument();
-      expect(screen.getByText(/Available MCP Coordination Tools \(13\)/i)).toBeInTheDocument();
-    });
+    expect(await screen.findByRole('heading', { name: 'DevRelay is not answering' })).toBeInTheDocument();
+    expect(useApp.getState().user).toBeNull();
   });
 
-  it('creates a new project via the Projects page modal form and displays it in the project grid', async () => {
+  it('keeps no session token where page scripts could read it', async () => {
+    render(<App />);
+    await createAccount(userEvent.setup());
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/token|session/i);
+  });
+
+  it('goes from an empty workspace to a task that an agent has', async () => {
     const user = userEvent.setup();
     render(<App />);
+    await createAccount(user);
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Create Account/i })).toBeInTheDocument();
-    });
+    await user.click(screen.getByRole('link', { name: 'Add a project' }));
+    let dialog = await screen.findByRole('dialog', { name: 'Add a project' });
+    await user.type(within(dialog).getByLabelText('Name'), 'Shop');
+    await user.click(within(dialog).getByRole('button', { name: 'Add project' }));
+    await screen.findByRole('heading', { name: 'Shop' });
 
-    await user.click(screen.getByRole('button', { name: /Create Account/i }));
-    await user.type(screen.getByLabelText(/Full Name/i), 'Project Creator');
-    await user.type(screen.getByLabelText(/Email Address/i), 'creator@devrelay.dev');
-    await user.type(screen.getByLabelText(/Password/i), 'SecurePass123!');
-    await user.click(screen.getByRole('button', { name: /Create Account & Workspace/i }));
+    const pages = screen.getByRole('navigation', { name: 'Pages' });
+    await user.click(within(pages).getByRole('link', { name: 'Agents' }));
+    await user.click((await screen.findAllByRole('button', { name: 'Add an agent' }))[0]);
+    dialog = await screen.findByRole('dialog', { name: 'Add an agent' });
+    await user.type(await within(dialog).findByLabelText('Name'), 'Reviewer');
+    await user.click(within(dialog).getByRole('button', { name: 'Add agent' }));
+    expect(await screen.findByLabelText('Agent key')).toHaveTextContent(/\S{20,}/);
+    await user.click(screen.getByRole('button', { name: 'I have copied it' }));
 
-    await waitFor(() => {
-      expect(screen.getByText(/Workspace Overview/i)).toBeInTheDocument();
-    });
+    await user.click(within(pages).getByRole('link', { name: 'Tasks' }));
+    await user.click((await screen.findAllByRole('button', { name: 'New task' }))[0]);
+    dialog = await screen.findByRole('dialog', { name: 'New task' });
+    await user.type(within(dialog).getByLabelText('Title'), 'Check the basket total');
+    await user.click(within(dialog).getByRole('button', { name: 'Create task' }));
+    await screen.findByRole('heading', { name: 'Check the basket total' });
 
-    const sidebarNav = screen.getByRole('navigation', { name: /Main Navigation/i });
-    await user.click(within(sidebarNav).getByRole('link', { name: /^Projects$/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /New Project/i })).toBeInTheDocument();
-    });
-
-    await user.click(screen.getByRole('button', { name: /New Project/i }));
-    await user.type(screen.getByLabelText(/Project Name/i), 'Realtime Telemetry Engine');
-    await user.type(
-      screen.getByLabelText(/Description/i),
-      'High-throughput telemetry coordination service'
-    );
-    await user.click(screen.getByRole('button', { name: /Create Project/i }));
-
-    await waitFor(() => {
-      expect(screen.getAllByText('Realtime Telemetry Engine').length).toBeGreaterThan(0);
-      expect(
-        screen.getAllByText('High-throughput telemetry coordination service').length
-      ).toBeGreaterThan(0);
-    });
+    await user.click(screen.getByRole('button', { name: 'Give to an agent' }));
+    dialog = await screen.findByRole('dialog', { name: 'Give to an agent' });
+    await within(dialog).findByRole('option', { name: /Reviewer/ });
+    await user.click(within(dialog).getByRole('button', { name: 'Give task' }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Status' })).toHaveValue('Claimed'));
+    expect(screen.getAllByRole('link', { name: 'Reviewer' }).length).toBeGreaterThan(0);
   });
 });

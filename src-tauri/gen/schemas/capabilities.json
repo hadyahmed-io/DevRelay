@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for DevRelay Desktop window","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"The window only shows pages; everything it does goes through DevRelay's own server.","local":true,"windows":["main"],"permissions":[]}}

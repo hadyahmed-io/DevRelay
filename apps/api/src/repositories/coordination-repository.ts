@@ -1,6 +1,16 @@
 import { AppDatabase } from '../db/database';
 import { MessageType } from '../validation/schemas';
 
+/** Whoever is looking: one of the two is set. */
+export interface Reader {
+  userId?: string;
+  agentId?: string;
+}
+
+export function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  return value && Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), max) : fallback;
+}
+
 export interface MessageRow {
   id: string;
   workspace_id: string;
@@ -24,6 +34,8 @@ export interface MessageRow {
   recipient_user_name?: string | null;
   project_name?: string | null;
   task_title?: string | null;
+  seen_by_reader?: number;
+  seen_at?: string | null;
 }
 
 export interface MessageDTO {
@@ -77,8 +89,8 @@ export function mapMessageRow(row: MessageRow): MessageDTO {
     messageType: row.message_type,
     content: row.content,
     metadata: meta,
-    isRead: Boolean(row.is_read),
-    readAt: row.read_at,
+    isRead: Boolean(row.seen_by_reader),
+    readAt: row.seen_at ?? null,
     isDemo: Boolean(row.is_demo),
     createdAt: row.created_at,
   };
@@ -313,30 +325,60 @@ export class CoordinationRepository {
   constructor(private readonly db: AppDatabase) {}
 
   // Messages
-  public findMessageById(workspaceId: string, messageId: string): MessageRow | undefined {
+  private static readonly MESSAGE_SELECT = `
+    SELECT m.*,
+      su.name AS sender_user_name,
+      sa.display_name AS sender_agent_name,
+      ra.display_name AS recipient_agent_name,
+      ru.name AS recipient_user_name,
+      p.name AS project_name,
+      t.title AS task_title,
+      (mr.read_at IS NOT NULL OR COALESCE(m.sender_user_id, m.sender_agent_id) = ?) AS seen_by_reader,
+      mr.read_at AS seen_at
+    FROM messages m
+    LEFT JOIN message_reads mr ON mr.message_id = m.id AND mr.reader_id = ?
+    LEFT JOIN users su ON su.id = m.sender_user_id
+    LEFT JOIN agents sa ON sa.id = m.sender_agent_id
+    LEFT JOIN agents ra ON ra.id = m.recipient_agent_id
+    LEFT JOIN users ru ON ru.id = m.recipient_user_id
+    LEFT JOIN projects p ON p.id = m.project_id
+    LEFT JOIN tasks t ON t.id = m.task_id`;
+
+  /**
+   * People see everything except other people's private messages. Agents see what they sent,
+   * what was sent to them, and what was sent to everyone.
+   */
+  private messageVisibility(reader: Reader): { sql: string; params: string[] } {
+    if (reader.agentId) {
+      return {
+        sql: `(m.sender_agent_id = ? OR m.recipient_agent_id = ? OR (m.recipient_agent_id IS NULL AND m.recipient_user_id IS NULL))`,
+        params: [reader.agentId, reader.agentId],
+      };
+    }
+    const userId = reader.userId ?? '';
+    return {
+      sql: `(m.recipient_user_id IS NULL OR m.recipient_user_id = ? OR m.sender_user_id = ?)`,
+      params: [userId, userId],
+    };
+  }
+
+  public findMessageById(workspaceId: string, messageId: string, reader: Reader = {}): MessageRow | undefined {
+    const readerId = reader.agentId ?? reader.userId ?? '';
+    const visible = this.messageVisibility(reader);
     return this.db.get<MessageRow>(
-      `SELECT m.*,
-        su.name AS sender_user_name,
-        sa.display_name AS sender_agent_name,
-        ra.display_name AS recipient_agent_name,
-        ru.name AS recipient_user_name,
-        p.name AS project_name,
-        t.title AS task_title
-       FROM messages m
-       LEFT JOIN users su ON su.id = m.sender_user_id
-       LEFT JOIN agents sa ON sa.id = m.sender_agent_id
-       LEFT JOIN agents ra ON ra.id = m.recipient_agent_id
-       LEFT JOIN users ru ON ru.id = m.recipient_user_id
-       LEFT JOIN projects p ON p.id = m.project_id
-       LEFT JOIN tasks t ON t.id = m.task_id
-       WHERE m.workspace_id = ? AND m.id = ?`,
+      `${CoordinationRepository.MESSAGE_SELECT} WHERE m.workspace_id = ? AND m.id = ? AND ${visible.sql}`,
+      readerId,
+      readerId,
       workspaceId,
-      messageId
+      messageId,
+      ...visible.params
     );
   }
 
+  /** The newest matching messages, oldest first. */
   public listMessages(
     workspaceId: string,
+    reader: Reader,
     filters?: {
       projectId?: string;
       taskId?: string;
@@ -347,24 +389,10 @@ export class CoordinationRepository {
       limit?: number;
     }
   ): MessageRow[] {
-    let sql = `
-      SELECT m.*,
-        su.name AS sender_user_name,
-        sa.display_name AS sender_agent_name,
-        ra.display_name AS recipient_agent_name,
-        ru.name AS recipient_user_name,
-        p.name AS project_name,
-        t.title AS task_title
-      FROM messages m
-      LEFT JOIN users su ON su.id = m.sender_user_id
-      LEFT JOIN agents sa ON sa.id = m.sender_agent_id
-      LEFT JOIN agents ra ON ra.id = m.recipient_agent_id
-      LEFT JOIN users ru ON ru.id = m.recipient_user_id
-      LEFT JOIN projects p ON p.id = m.project_id
-      LEFT JOIN tasks t ON t.id = m.task_id
-      WHERE m.workspace_id = ?
-    `;
-    const params: Array<string | number> = [workspaceId];
+    const readerId = reader.agentId ?? reader.userId ?? '';
+    const visible = this.messageVisibility(reader);
+    let sql = `${CoordinationRepository.MESSAGE_SELECT} WHERE m.workspace_id = ? AND ${visible.sql}`;
+    const params: Array<string | number> = [readerId, readerId, workspaceId, ...visible.params];
 
     if (filters?.projectId) {
       sql += ` AND m.project_id = ?`;
@@ -383,18 +411,17 @@ export class CoordinationRepository {
       params.push(filters.messageType);
     }
     if (filters?.unreadOnly) {
-      sql += ` AND m.is_read = 0`;
+      sql += ` AND mr.read_at IS NULL AND COALESCE(m.sender_user_id, m.sender_agent_id, '') != ?`;
+      params.push(readerId);
     }
     if (filters?.search) {
       sql += ` AND LOWER(m.content) LIKE LOWER(?)`;
       params.push(`%${filters.search}%`);
     }
 
-    const limit = Math.min(filters?.limit || 200, 500);
-    sql += ` ORDER BY m.created_at ASC LIMIT ?`;
-    params.push(limit);
-
-    return this.db.all<MessageRow>(sql, ...params);
+    sql += ` ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`;
+    params.push(clampLimit(filters?.limit, 200, 500));
+    return this.db.all<MessageRow>(sql, ...params).reverse();
   }
 
   public createMessage(msg: MessageRow): MessageRow {
@@ -422,35 +449,33 @@ export class CoordinationRepository {
       msg.created_at
     );
 
-    return this.findMessageById(msg.workspace_id, msg.id)!;
+    return this.findMessageById(msg.workspace_id, msg.id, {
+      agentId: msg.sender_user_id ? undefined : (msg.sender_agent_id ?? undefined),
+      userId: msg.sender_user_id ?? undefined,
+    })!;
   }
 
-  public markMessageRead(workspaceId: string, messageId: string, nowIso: string): MessageRow | undefined {
+  public markMessageRead(workspaceId: string, messageId: string, reader: Reader, nowIso: string): MessageRow | undefined {
+    if (!this.findMessageById(workspaceId, messageId, reader)) return undefined;
     this.db.run(
-      `UPDATE messages SET is_read = 1, read_at = ? WHERE workspace_id = ? AND id = ?`,
+      `INSERT OR IGNORE INTO message_reads (message_id, reader_id, read_at) VALUES (?, ?, ?)`,
+      messageId,
+      reader.agentId ?? reader.userId ?? '',
+      nowIso
+    );
+    return this.findMessageById(workspaceId, messageId, reader);
+  }
+
+  public markAllMessagesRead(workspaceId: string, reader: Reader, nowIso: string): number {
+    const visible = this.messageVisibility(reader);
+    return this.db.run(
+      `INSERT OR IGNORE INTO message_reads (message_id, reader_id, read_at)
+       SELECT m.id, ?, ? FROM messages m WHERE m.workspace_id = ? AND ${visible.sql}`,
+      reader.agentId ?? reader.userId ?? '',
       nowIso,
       workspaceId,
-      messageId
-    );
-    return this.findMessageById(workspaceId, messageId);
-  }
-
-  public markAllMessagesRead(workspaceId: string, nowIso: string, recipientAgentId?: string): number {
-    if (recipientAgentId) {
-      const res = this.db.run(
-        `UPDATE messages SET is_read = 1, read_at = ? WHERE workspace_id = ? AND recipient_agent_id = ? AND is_read = 0`,
-        nowIso,
-        workspaceId,
-        recipientAgentId
-      );
-      return res.changes;
-    }
-    const res = this.db.run(
-      `UPDATE messages SET is_read = 1, read_at = ? WHERE workspace_id = ? AND is_read = 0`,
-      nowIso,
-      workspaceId
-    );
-    return res.changes;
+      ...visible.params
+    ).changes;
   }
 
   // Handoffs
@@ -686,9 +711,8 @@ export class CoordinationRepository {
       params.push(filters.toDate);
     }
 
-    const limit = Math.min(filters?.limit || 150, 500);
-    sql += ` ORDER BY ae.created_at DESC LIMIT ?`;
-    params.push(limit);
+    sql += ` ORDER BY ae.created_at DESC, ae.rowid DESC LIMIT ?`;
+    params.push(clampLimit(filters?.limit, 150, 500));
 
     return this.db.all<ActivityEventRow>(sql, ...params);
   }
@@ -725,7 +749,7 @@ export class CoordinationRepository {
     const params: string[] = [workspaceId];
 
     if (target.userId) {
-      sql += ` AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_agent_id IS NULL))`;
+      sql += ` AND recipient_user_id = ?`;
       params.push(target.userId);
     } else if (target.agentId) {
       sql += ` AND recipient_agent_id = ?`;
@@ -740,36 +764,33 @@ export class CoordinationRepository {
     return this.db.all<NotificationRow>(sql, ...params);
   }
 
-  public markNotificationRead(workspaceId: string, notificationId: string, nowIso: string): void {
-    this.db.run(
-      `UPDATE notifications SET is_read = 1, read_at = ? WHERE workspace_id = ? AND id = ?`,
-      nowIso,
-      workspaceId,
-      notificationId
+  public markNotificationRead(
+    workspaceId: string,
+    notificationId: string,
+    target: Reader,
+    nowIso: string
+  ): boolean {
+    const column = target.agentId ? 'recipient_agent_id' : 'recipient_user_id';
+    return (
+      this.db.run(
+        `UPDATE notifications SET is_read = 1, read_at = COALESCE(read_at, ?)
+         WHERE workspace_id = ? AND id = ? AND ${column} = ?`,
+        nowIso,
+        workspaceId,
+        notificationId,
+        target.agentId ?? target.userId ?? ''
+      ).changes > 0
     );
   }
 
-  public markAllNotificationsRead(
-    workspaceId: string,
-    target: { userId?: string; agentId?: string },
-    nowIso: string
-  ): void {
-    if (target.userId) {
-      this.db.run(
-        `UPDATE notifications SET is_read = 1, read_at = ?
-         WHERE workspace_id = ? AND (recipient_user_id = ? OR recipient_user_id IS NULL) AND is_read = 0`,
-        nowIso,
-        workspaceId,
-        target.userId
-      );
-    } else if (target.agentId) {
-      this.db.run(
-        `UPDATE notifications SET is_read = 1, read_at = ?
-         WHERE workspace_id = ? AND recipient_agent_id = ? AND is_read = 0`,
-        nowIso,
-        workspaceId,
-        target.agentId
-      );
-    }
+  public markAllNotificationsRead(workspaceId: string, target: Reader, nowIso: string): void {
+    const column = target.agentId ? 'recipient_agent_id' : 'recipient_user_id';
+    this.db.run(
+      `UPDATE notifications SET is_read = 1, read_at = ?
+       WHERE workspace_id = ? AND ${column} = ? AND is_read = 0`,
+      nowIso,
+      workspaceId,
+      target.agentId ?? target.userId ?? ''
+    );
   }
 }

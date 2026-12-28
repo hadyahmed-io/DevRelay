@@ -1,11 +1,12 @@
-import { spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AppDatabase } from '../db/database';
 import { ExecutionPermissions, ProviderId } from '../validation/schemas';
 import { newId } from '../utils/crypto';
-import { validateWorkspaceDirectory } from '../utils/paths';
+import { toSpawnable } from '../utils/executable';
+import { AppError } from '../utils/errors';
 
 export interface ProviderCapabilitiesDTO {
   headlessExecution: boolean;
@@ -78,18 +79,18 @@ function enrichProviderDto(base: ProviderStatusDTO): ProviderStatusDTO {
         'Open a Windows terminal and run: agy',
         'Complete the interactive Google account sign-in flow.',
         'Verify model access by running: agy models',
-        'Click "Test Connection" in DevRelay to re-verify.'
+        'Come back here and press "Check again".'
       );
     } else {
       remediationSteps.push(
         'Option A (Interactive Sign-In): Open PowerShell and run: codex login',
-        'Option B (API Key): Set OPENAI_API_KEY in your Windows environment: setx OPENAI_API_KEY "sk-..."',
+        'Option B (API key): add OPENAI_API_KEY under Windows Settings > System > About > Advanced system settings > Environment Variables, then restart DevRelay.',
         ...(base.diagnostics.configTomlCorrupted
           ? [
               'Note: ~/.codex/config.toml contains null bytes; DevRelay automatically passes --ignore-user-config during headless execution.',
             ]
           : []),
-        'Click "Test Connection" in DevRelay after signing in.'
+        'Come back here and press "Check again".'
       );
     }
   }
@@ -154,10 +155,17 @@ export interface ParsedExecutionLine {
 }
 
 export interface BuiltExecutionCommand {
-  executablePath: string;
+  command: string;
   args: string[];
-  workingDirectory: string;
-  envOverrides?: Record<string, string>;
+  /** Text for standard input, for CLIs that read the prompt there. */
+  stdin?: string;
+}
+
+const MAX_WINDOWS_PROMPT_LENGTH = 30_000;
+const TEST_TIMEOUT_SECONDS = 60;
+
+export function isReadOnlyRun(permissions: ExecutionPermissions): boolean {
+  return permissions.allowFileEdits === false || permissions.mode === 'read-only' || permissions.mode === 'plan';
 }
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
@@ -180,6 +188,27 @@ export function redactSensitiveText(input: string): string {
   return out;
 }
 
+/** Child tools must not inherit DevRelay's own secrets. */
+export function buildChildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const name of ['SESSION_SECRET', 'DEVRELAY_DESKTOP_TOKEN', 'DATABASE_PATH', 'DEVRELAY_AGENT_API_KEY']) {
+    delete env[name];
+  }
+  return { ...env, ...extra };
+}
+
+export function killProcessTree(child: ChildProcess): void {
+  if (process.platform === 'win32' && child.pid) {
+    spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+      shell: false,
+      windowsHide: true,
+      stdio: 'ignore',
+    }).on('error', () => child.kill());
+  } else {
+    child.kill('SIGTERM');
+  }
+}
+
 export function runProcessCapture(
   executable: string,
   args: string[],
@@ -187,6 +216,7 @@ export function runProcessCapture(
     cwd?: string;
     timeoutMs?: number;
     env?: NodeJS.ProcessEnv;
+    stdin?: string;
   }
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; error?: string }> {
   return new Promise((resolve) => {
@@ -196,15 +226,18 @@ export function runProcessCapture(
     let timedOut = false;
     let settled = false;
 
-    let child;
+    let child: ChildProcess;
     try {
-      child = spawn(executable, args, {
+      const program = toSpawnable(executable);
+      child = spawn(program.command, [...program.prefixArgs, ...args], {
         cwd: options?.cwd || process.cwd(),
-        env: options?.env || process.env,
+        env: options?.env || buildChildEnv(),
         shell: false,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options?.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(options?.stdin);
     } catch (err) {
       resolve({
         exitCode: null,
@@ -218,27 +251,15 @@ export function runProcessCapture(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-            shell: false,
-            windowsHide: true,
-            stdio: 'ignore',
-          });
-        } else {
-          child.kill('SIGKILL');
-        }
-      } catch {
-        // ignore kill error
-      }
+      killProcessTree(child);
     }, timeoutMs);
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+    // setEncoding keeps characters that are split across two chunks intact.
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
     });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
     });
 
     child.on('error', (err) => {
@@ -553,6 +574,13 @@ export class ProviderRegistryService {
       JSON.stringify(dto.diagnostics),
       dto.updatedAt
     );
+    this.db.run(
+      `DELETE FROM provider_verification_history WHERE provider_id = ? AND id NOT IN (
+        SELECT id FROM provider_verification_history WHERE provider_id = ? ORDER BY verified_at DESC LIMIT 50
+      )`,
+      dto.id,
+      dto.id
+    );
   }
 
   private async verifyAntigravity(): Promise<ProviderStatusDTO> {
@@ -593,7 +621,7 @@ export class ProviderRegistryService {
 
     const version = versionRes.exitCode === 0 ? versionRes.stdout.trim().split(/\r?\n/)[0] : null;
     const helpText = `${helpRes.stdout}\n${helpRes.stderr}`;
-    const supportsHeadless = helpText.includes('--print') || helpText.includes('-p');
+    const supportsHeadless = /(^|\s)--print\b/m.test(helpText);
     const supportsStructuredOutput = helpText.includes('stream-json');
     const supportsMcp = helpText.includes('mcp');
 
@@ -759,7 +787,7 @@ export class ProviderRegistryService {
       supportsStructuredOutput,
       supportsMcp: true,
       sandboxModes: ['workspace-write', 'read-only'],
-      availableModels: authenticated ? ['o3', 'o4-mini', 'gpt-5-codex', 'codex-mini-latest'] : [],
+      availableModels: [],
       mcpServers: [],
       diagnostics: {
         checkedAt: nowIso,
@@ -782,89 +810,122 @@ export class ProviderRegistryService {
     return enriched;
   }
 
-  public async buildExecutionCommand(options: {
+  /** Finds the installed CLI. Throws when it is missing or was last seen signed out. */
+  public async requireExecutable(providerId: ProviderId): Promise<string> {
+    const file =
+      providerId === 'google-antigravity-cli' ? await resolveAntigravityBinary() : await resolveCodexBinary();
+    const name = providerId === 'google-antigravity-cli' ? 'Google Antigravity CLI' : 'OpenAI Codex CLI';
+    if (!file) {
+      throw new AppError(400, 'PROVIDER_NOT_INSTALLED', `${name} is not installed on this computer.`);
+    }
+    const known = this.getCachedProviders().find((provider) => provider.id === providerId);
+    if (known?.installed && !known.authenticated) {
+      throw new AppError(
+        409,
+        'PROVIDER_NOT_READY',
+        `${name} is not signed in. Sign in, then press "Check again" on the Tools page.`
+      );
+    }
+    return file;
+  }
+
+  public buildExecutionCommand(options: {
     providerId: ProviderId;
+    executable: string;
     workingDirectory: string;
     prompt: string;
     permissions: ExecutionPermissions;
-  }): Promise<BuiltExecutionCommand> {
-    const canonicalDir = validateWorkspaceDirectory(options.workingDirectory);
-
-    if (options.permissions.model && !/^[a-zA-Z0-9._:-]{1,100}$/.test(options.permissions.model)) {
-      throw new Error('Invalid model identifier specified.');
+  }): BuiltExecutionCommand {
+    const { permissions, prompt, workingDirectory } = options;
+    if (permissions.model && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}$/.test(permissions.model)) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'That model name is not valid.');
     }
+    const readOnly = isReadOnlyRun(permissions);
+    const program = toSpawnable(options.executable);
 
     if (options.providerId === 'google-antigravity-cli') {
-      const exePath = await resolveAntigravityBinary();
-      if (!exePath) {
-        throw new Error('Google Antigravity CLI (agy) is not installed on this machine.');
+      // This CLI only takes the prompt as an argument, and Windows limits a command line to 32,767 characters.
+      if (process.platform === 'win32' && prompt.length > MAX_WINDOWS_PROMPT_LENGTH) {
+        throw new AppError(
+          400,
+          'VALIDATION_ERROR',
+          `The task text is too long for the Antigravity CLI on Windows (${prompt.length} characters, limit ${MAX_WINDOWS_PROMPT_LENGTH}). Shorten the description or instructions.`
+        );
       }
-
-      const mode =
-        options.permissions.allowFileEdits === false || options.permissions.mode === 'read-only'
-          ? 'plan'
-          : options.permissions.mode === 'auto' || options.permissions.mode === 'plan'
-            ? options.permissions.mode
-            : 'accept-edits';
-
-      const args: string[] = [
+      const args = [
         '-p',
-        options.prompt,
+        prompt,
         '--output-format',
         'stream-json',
         '--mode',
-        mode,
+        readOnly ? 'plan' : permissions.mode === 'auto' ? 'auto' : 'accept-edits',
         '--add-dir',
-        canonicalDir,
+        workingDirectory,
         '--print-timeout',
-        `${options.permissions.timeoutSeconds || 300}s`,
+        `${permissions.timeoutSeconds}s`,
       ];
+      if (permissions.sandbox) args.push('--sandbox');
+      if (permissions.model) args.push('--model', permissions.model);
+      if (permissions.effort) args.push('--effort', permissions.effort);
+      return { command: program.command, args: [...program.prefixArgs, ...args] };
+    }
 
-      if (options.permissions.sandbox) {
-        args.push('--sandbox');
-      }
-      if (options.permissions.model) {
-        args.push('--model', options.permissions.model);
-      }
-      if (options.permissions.effort) {
-        args.push('--effort', options.permissions.effort);
-      }
+    const args = ['exec', '--json', '--skip-git-repo-check'];
+    if (hasCorruptedCodexConfigToml().corrupted) args.push('--ignore-user-config');
+    args.push('--cd', workingDirectory, '--sandbox', readOnly ? 'read-only' : 'workspace-write');
+    if (permissions.model) args.push('-m', permissions.model);
+    // "-" makes Codex read the prompt from standard input, which has no length limit.
+    args.push('-');
+    return { command: program.command, args: [...program.prefixArgs, ...args], stdin: prompt };
+  }
 
+  /** Asks the CLI for a one-word reply, read-only and in an empty folder. */
+  public async testReply(
+    providerId: ProviderId
+  ): Promise<{ ok: boolean; reply: string; durationMs: number; error: string | null }> {
+    const executable = await this.requireExecutable(providerId);
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'devrelay-check-'));
+    const started = Date.now();
+    try {
+      const built = this.buildExecutionCommand({
+        providerId,
+        executable,
+        workingDirectory: folder,
+        prompt: 'Reply with only the word READY. Do not use any tools.',
+        permissions: {
+          mode: 'plan',
+          sandbox: true,
+          allowFileEdits: false,
+          autoClaimFiles: false,
+          timeoutSeconds: TEST_TIMEOUT_SECONDS,
+        },
+      });
+      const result = await runProcessCapture(built.command, built.args, {
+        cwd: folder,
+        timeoutMs: (TEST_TIMEOUT_SECONDS + 5) * 1000,
+        stdin: built.stdin,
+      });
+      let reply = '';
+      let error = '';
+      for (const line of result.stdout.split(/\r?\n/)) {
+        const parsed = this.parseOutputLine(providerId, 'stdout', line);
+        if (parsed.finalResultSummary) reply = parsed.finalResultSummary;
+        if (parsed.isError) error = parsed.displayLine;
+      }
+      const ok = result.exitCode === 0 && !result.timedOut && Boolean(reply);
       return {
-        executablePath: exePath,
-        args,
-        workingDirectory: canonicalDir,
+        ok,
+        reply: reply.slice(0, 500),
+        durationMs: Date.now() - started,
+        error: ok
+          ? null
+          : result.timedOut
+            ? `No reply within ${TEST_TIMEOUT_SECONDS} seconds.`
+            : error || result.error || result.stderr.trim().split(/\r?\n/).pop() || 'The CLI finished without a reply.',
       };
+    } finally {
+      fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 });
     }
-
-    // openai-codex-cli
-    const exePath = await resolveCodexBinary();
-    if (!exePath) {
-      throw new Error('OpenAI Codex CLI (codex) is not installed on this machine.');
-    }
-
-    const sandboxMode =
-      options.permissions.allowFileEdits === false || options.permissions.mode === 'read-only'
-        ? 'read-only'
-        : 'workspace-write';
-
-    const args: string[] = ['exec', '--json', '--skip-git-repo-check'];
-    if (hasCorruptedCodexConfigToml().corrupted) {
-      args.push('--ignore-user-config');
-    }
-    args.push('--cd', canonicalDir, '--sandbox', sandboxMode);
-
-    if (options.permissions.model) {
-      args.push('-m', options.permissions.model);
-    }
-
-    args.push(options.prompt);
-
-    return {
-      executablePath: exePath,
-      args,
-      workingDirectory: canonicalDir,
-    };
   }
 
   public parseOutputLine(
@@ -891,29 +952,26 @@ export class ProviderRegistryService {
             const initObj = parsed.init as Record<string, unknown>;
             return {
               eventType: 'agy.init',
-              displayLine: `[Antigravity Init] Conversation ${String(initObj.conversation_id || '')} | Model: ${String(initObj.model || 'default')} | CWD: ${String(initObj.cwd || '')}`,
+              displayLine: `Session started with ${String(initObj.model || 'the default model')}`,
               structured: parsed,
             };
           }
           if (ev === 'step_update' && parsed.step_update && typeof parsed.step_update === 'object') {
             const step = parsed.step_update as Record<string, unknown>;
             const stepType = String(step.step_type || 'step');
-            const state = String(step.state || '');
             const textDelta = typeof step.text_delta === 'string' ? step.text_delta.trim() : '';
             const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
             const toolNames = toolCalls
               .map((tc) => (tc && typeof tc === 'object' ? String((tc as Record<string, unknown>).name || '') : ''))
               .filter(Boolean);
-            const summaryParts = [`[Step #${step.step_index ?? 0} ${stepType} ${state}]`];
-            if (toolNames.length > 0) {
-              summaryParts.push(`Tools: ${toolNames.join(', ')}`);
-            }
-            if (textDelta) {
-              summaryParts.push(textDelta);
-            }
+            const summaryParts = [
+              ...(toolNames.length > 0 ? [`Used ${toolNames.join(', ')}`] : []),
+              ...(textDelta ? [textDelta] : []),
+            ];
             return {
               eventType: `agy.step.${stepType}`,
-              displayLine: summaryParts.join(' '),
+              // Progress ticks without text or tools carry nothing worth showing.
+              displayLine: summaryParts.join('. '),
               structured: parsed,
             };
           }
@@ -923,7 +981,7 @@ export class ProviderRegistryService {
             const status = String(resObj.status || 'DONE');
             return {
               eventType: 'agy.result',
-              displayLine: `[Antigravity Result (${status})] ${responseText}`,
+              displayLine: responseText || `Finished (${status})`,
               structured: parsed,
               finalResultSummary: responseText,
             };
@@ -935,24 +993,24 @@ export class ProviderRegistryService {
           if (type === 'thread.started') {
             return {
               eventType: 'codex.thread.started',
-              displayLine: `[Codex Thread Started] thread_id=${String(parsed.thread_id || '')}`,
+              displayLine: 'Session started',
               structured: parsed,
             };
           }
           if (type === 'turn.started') {
             return {
               eventType: 'codex.turn.started',
-              displayLine: `[Codex Turn Started] Processing prompt...`,
+              displayLine: 'Working on the task',
               structured: parsed,
             };
           }
           if (type === 'item.completed' && parsed.item && typeof parsed.item === 'object') {
             const item = parsed.item as Record<string, unknown>;
             const itemType = String(item.type || 'item');
-            const text = String(item.text || item.message || '').trim();
+            const text = String(item.text || item.message || item.command || '').trim();
             return {
               eventType: `codex.item.${itemType}`,
-              displayLine: `[Codex ${itemType}] ${text}`,
+              displayLine: text || itemType.replace(/_/g, ' '),
               structured: parsed,
               isError: itemType === 'error',
               finalResultSummary: itemType === 'agent_message' ? text : undefined,
@@ -963,7 +1021,7 @@ export class ProviderRegistryService {
             const msg = String(errObj.message || parsed.message || cleanLine);
             return {
               eventType: `codex.${type}`,
-              displayLine: `[Codex Error] ${msg}`,
+              displayLine: msg,
               structured: parsed,
               isError: true,
             };

@@ -234,8 +234,8 @@ describe('DevRelay API Integration Tests', () => {
 
       const ssePromise = (async () => {
         const res = await fetch(
-          `${baseUrl}/api/workspaces/${wsId}/events?token=${encodeURIComponent(token)}`,
-          { signal: controller.signal }
+          `${baseUrl}/api/workspaces/${wsId}/events`,
+          { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } }
         );
         const reader = res.body!.getReader();
         const decoder = new TextDecoder();
@@ -265,7 +265,7 @@ describe('DevRelay API Integration Tests', () => {
 
       const combinedStream = receivedChunks.join('');
       expect(combinedStream).toContain('event: connected');
-      expect(combinedStream).toContain('event: project.created');
+      expect(combinedStream).toContain('"type":"project.created"');
       expect(combinedStream).toContain('Realtime Project');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

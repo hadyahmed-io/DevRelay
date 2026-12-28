@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AppDatabase } from './database';
+import { findProjectFile } from '../config';
 
 export interface MigrationRecord {
   id: number;
@@ -9,20 +10,9 @@ export interface MigrationRecord {
 }
 
 export function resolveMigrationsDir(): string {
-  const candidates = [
-    path.resolve(process.cwd(), 'database/migrations'),
-    path.resolve(process.cwd(), '../../database/migrations'),
-    path.resolve(__dirname, '../../../../database/migrations'),
-    path.resolve(__dirname, '../../../database/migrations'),
-  ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  throw new Error(`Could not locate database/migrations directory from ${process.cwd()}`);
+  const dir = findProjectFile('database', 'migrations');
+  if (!dir) throw new Error('The database/migrations folder is missing.');
+  return dir;
 }
 
 export function runMigrations(db: AppDatabase, customMigrationsDir?: string): string[] {

@@ -59,6 +59,14 @@ export const LoginUserSchema = z.object({
   password: z.string().min(1, 'Password is required.').max(128),
 });
 
+export const ChangePasswordSchema = z.object({
+  currentPassword: z.string().max(128).optional(),
+  newPassword: z
+    .string()
+    .min(8, 'Password must be at least 8 characters.')
+    .max(128, 'Password cannot exceed 128 characters.'),
+});
+
 export const UpdateUserProfileSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
   avatarColor: z.string().trim().max(32).optional(),
@@ -99,11 +107,21 @@ export const UpdateWorkspaceMemberSchema = z.object({
 });
 
 // Project Schemas
+/** Shown as a link, so only real web or SSH repository addresses are accepted. */
+const RepositoryUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine((value) => value === '' || /^(https?:\/\/|ssh:\/\/|git@)\S+$/i.test(value), 'Enter a repository address that starts with https://, ssh:// or git@.')
+  .transform((value) => value || null)
+  .optional()
+  .nullable();
+
 export const CreateProjectSchema = z.object({
   name: z.string().trim().min(2, 'Project name must be at least 2 characters.').max(120),
   description: z.string().trim().max(2000).optional().default(''),
   workspacePath: z.string().trim().max(1024).optional().nullable(),
-  repositoryUrl: z.string().trim().max(500).optional().nullable(),
+  repositoryUrl: RepositoryUrlSchema,
   defaultBranch: z.string().trim().max(100).optional().default('main'),
   techTags: z.array(z.string().trim().min(1).max(40)).max(20).optional().default([]),
   status: ProjectStatusEnum.optional().default('active'),
@@ -113,7 +131,7 @@ export const UpdateProjectSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
   description: z.string().trim().max(2000).optional(),
   workspacePath: z.string().trim().max(1024).optional().nullable(),
-  repositoryUrl: z.string().trim().max(500).optional().nullable(),
+  repositoryUrl: RepositoryUrlSchema,
   defaultBranch: z.string().trim().max(100).optional(),
   techTags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
   status: ProjectStatusEnum.optional(),
@@ -164,12 +182,19 @@ export const AgentHeartbeatSchema = z.object({
 });
 
 // Task Schemas
+const DueDateSchema = z
+  .string()
+  .trim()
+  .refine((value) => !Number.isNaN(Date.parse(value)), 'Due date is not a valid date.')
+  .optional()
+  .nullable();
+
 export const CreateTaskSchema = z.object({
   projectId: z.string().trim().min(1, 'Project ID is required.'),
   title: z.string().trim().min(2, 'Task title must be at least 2 characters.').max(200),
   description: z.string().trim().max(5000).optional().default(''),
   priority: TaskPriorityEnum.optional().default('Medium'),
-  status: TaskStatusEnum.optional().default('Ready'),
+  status: TaskStatusEnum.optional(),
   assignedAgentId: z.string().trim().optional().nullable(),
   allowSharedAssignment: z.boolean().optional().default(false),
   acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).max(30).optional().default([]),
@@ -177,7 +202,7 @@ export const CreateTaskSchema = z.object({
   instructions: z.string().trim().max(5000).optional().default(''),
   labels: z.array(z.string().trim().min(1).max(50)).max(20).optional().default([]),
   dependencyTaskIds: z.array(z.string().trim().min(1)).max(25).optional().default([]),
-  dueDate: z.string().trim().optional().nullable(),
+  dueDate: DueDateSchema,
 });
 
 export const UpdateTaskSchema = z.object({
@@ -192,7 +217,7 @@ export const UpdateTaskSchema = z.object({
   instructions: z.string().trim().max(5000).optional(),
   labels: z.array(z.string().trim().min(1).max(50)).max(20).optional(),
   dependencyTaskIds: z.array(z.string().trim().min(1)).max(25).optional(),
-  dueDate: z.string().trim().optional().nullable(),
+  dueDate: DueDateSchema,
   archived: z.boolean().optional(),
 });
 
@@ -273,7 +298,7 @@ export type ExecutionStatus = z.infer<typeof ExecutionStatusEnum>;
 
 export const ExecutionPermissionsSchema = z.object({
   mode: z.enum(['accept-edits', 'auto', 'plan', 'workspace-write', 'read-only']).optional().default('accept-edits'),
-  sandbox: z.boolean().optional().default(false),
+  sandbox: z.boolean().optional().default(true),
   allowFileEdits: z.boolean().optional().default(true),
   autoClaimFiles: z.boolean().optional().default(true),
   timeoutSeconds: z.number().int().min(10).max(3600).optional().default(300),
@@ -292,34 +317,24 @@ export const StartExecutionSchema = z.object({
   permissions: ExecutionPermissionsSchema.optional().default({}),
 });
 
-export const TestProviderExecutionSchema = z.object({
-  prompt: z.string().trim().min(1).max(2000).optional().default('Reply with ONLY the word PONG and do not call any tools.'),
-  workingDirectory: z.string().trim().max(1024).optional(),
-  timeoutSeconds: z.number().int().min(10).max(180).optional().default(45),
-});
-
 export const RegisterMcpProviderSchema = z.object({
   providerId: ProviderIdEnum,
-  transport: z.enum(['http', 'stdio']).optional().default('http'),
+  agentId: z.string().trim().min(1, 'Choose the agent this CLI will act as.'),
 });
 
-export const UpdateRunnerPolicySchema = z.object({
-  shutdownPolicy: z
-    .enum([
-      'prompt',
-      'cancel_running',
-      'wait_for_completion',
-      'ask',
-      'cancel_all',
-      'keep_running',
-    ])
-    .transform((val): 'prompt' | 'cancel_running' | 'wait_for_completion' => {
-      if (val === 'ask') return 'prompt';
-      if (val === 'cancel_all') return 'cancel_running';
-      if (val === 'keep_running') return 'wait_for_completion';
-      return val;
-    }),
+export const RunnerPolicyEnum = z.enum(['prompt', 'cancel_running', 'wait_for_completion']);
+export type RunnerPolicy = z.infer<typeof RunnerPolicyEnum>;
+
+export const UpdateRunnerPolicySchema = z.object({ shutdownPolicy: RunnerPolicyEnum });
+
+export const DesktopShutdownSchema = z.object({
+  mode: z.enum(['auto', 'cancel', 'wait']).optional().default('auto'),
 });
 
-export const UpdateDesktopPreferencesSchema = z.record(z.unknown());
+export const UpdateDesktopPreferencesSchema = z
+  .object({
+    theme: z.enum(['light', 'dark', 'system']).optional(),
+    defaultExecutionTimeoutSeconds: z.number().int().min(10).max(3600).optional(),
+  })
+  .strict();
 

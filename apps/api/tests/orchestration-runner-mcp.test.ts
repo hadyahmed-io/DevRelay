@@ -7,6 +7,10 @@ import { AppDatabase, setDb } from '../src/db/database';
 import { runMigrations } from '../src/db/migrator';
 import { createApp } from '../src/app';
 import { DevRelayMcpServer } from '../src/mcp/mcp-server';
+import { DESKTOP_TOKEN, FAKE_CLI } from './helpers';
+
+// Set DEVRELAY_TEST_REAL_CLI=1 to use the installed CLIs. The last test then spends real quota.
+const USE_REAL_CLI = process.env.DEVRELAY_TEST_REAL_CLI === '1';
 
 describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution Tests', () => {
   let db: AppDatabase;
@@ -17,12 +21,13 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
   async function apiCall(
     method: string,
     urlPath: string,
-    options?: { token?: string; body?: unknown }
+    options?: { token?: string; body?: unknown; desktop?: boolean }
   ): Promise<{ status: number; body: any }> {
     const headers: Record<string, string> = {};
     if (options?.token) {
       headers.Authorization = `Bearer ${options.token}`;
     }
+    if (options?.desktop) headers['x-devrelay-desktop'] = DESKTOP_TOKEN;
     if (options?.body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
@@ -36,6 +41,11 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
   }
 
   beforeEach(async () => {
+    process.env.DEVRELAY_DESKTOP_TOKEN = DESKTOP_TOKEN;
+    if (!USE_REAL_CLI) {
+      process.env.AGY_CLI_PATH = FAKE_CLI;
+      process.env.CODEX_CLI_PATH = FAKE_CLI;
+    }
     db = new AppDatabase(':memory:');
     runMigrations(db);
     setDb(db);
@@ -53,6 +63,7 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
     await new Promise<void>((resolve) => server.close(() => resolve()));
     setDb(null);
     db.close();
+    for (const name of ['DEVRELAY_DESKTOP_TOKEN', 'AGY_CLI_PATH', 'CODEX_CLI_PATH']) delete process.env[name];
     try {
       fs.rmSync(tempWorkspaceDir, { recursive: true, force: true });
     } catch {
@@ -60,8 +71,8 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
     }
   });
 
-  it('bootstraps local desktop session and detects real Windows CLI providers (Google Antigravity & OpenAI Codex)', async () => {
-    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap');
+  it('bootstraps local desktop session and detects the CLI providers', async () => {
+    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap', { desktop: true });
     expect(bootRes.status).toBe(200);
     expect(bootRes.body.sessionToken).toBeDefined();
     expect(bootRes.body.workspaces.length).toBeGreaterThan(0);
@@ -105,7 +116,7 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
   }, 45000);
 
   it('exposes all 13 required DevRelay MCP tools over JSON-RPC 2.0 and records MCP audit logs', async () => {
-    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap');
+    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap', { desktop: true });
     const token = bootRes.body.sessionToken as string;
     const wsId = bootRes.body.workspaces[0].id as string;
 
@@ -288,8 +299,8 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
     expect(persistedLogs.length).toBeGreaterThanOrEqual(5);
   });
 
-  it('executes a real Google Antigravity CLI process and/or captures real CLI execution streams, file claims, and diffs', async () => {
-    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap');
+  it.runIf(USE_REAL_CLI)('executes a real Google Antigravity CLI process and/or captures real CLI execution streams, file claims, and diffs', async () => {
+    const bootRes = await apiCall('POST', '/api/auth/desktop-bootstrap', { desktop: true });
     const token = bootRes.body.sessionToken as string;
     const wsId = bootRes.body.workspaces[0].id as string;
 
@@ -344,7 +355,8 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
         providerId: 'google-antigravity-cli',
         workingDirectory: tempWorkspaceDir,
         permissions: {
-          mode: 'plan',
+          mode: 'accept-edits',
+          sandbox: true,
           autoClaimFiles: true,
           timeoutSeconds: 30,
         },

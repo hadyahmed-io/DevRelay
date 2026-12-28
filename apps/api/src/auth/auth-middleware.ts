@@ -18,9 +18,6 @@ declare global {
 }
 
 export function extractUserSessionToken(req: Request): string | undefined {
-  if (req.cookies && typeof req.cookies.devrelay_session === 'string') {
-    return req.cookies.devrelay_session;
-  }
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
@@ -28,8 +25,8 @@ export function extractUserSessionToken(req: Request): string | undefined {
       return token;
     }
   }
-  if (typeof req.query.token === 'string' && req.query.token.startsWith('dvrs_')) {
-    return req.query.token;
+  if (typeof req.cookies?.devrelay_session === 'string') {
+    return req.cookies.devrelay_session;
   }
   return undefined;
 }
@@ -45,9 +42,6 @@ export function extractAgentApiKey(req: Request): string | undefined {
     if (token.startsWith('dvr_')) {
       return token;
     }
-  }
-  if (typeof req.query.apiKey === 'string' && req.query.apiKey.startsWith('dvr_')) {
-    return req.query.apiKey;
   }
   return undefined;
 }
@@ -76,6 +70,7 @@ export function requireAgentKey(req: Request, _res: Response, next: NextFunction
     }
     const agentService = new AgentService(getDb());
     const { keyRow, agentRow } = agentService.verifyApiKey(rawKey);
+    if (req.method !== 'GET') agentService.requireActiveWorkspace(keyRow.workspace_id);
     req.agentKey = keyRow;
     req.agent = agentRow;
     next();
@@ -99,6 +94,7 @@ export function requireRegisteredAgent(req: Request, _res: Response, next: NextF
         'This API key has not been bound to a registered agent yet. Call POST /api/agent/register first.'
       );
     }
+    if (req.method !== 'GET') agentService.requireActiveWorkspace(keyRow.workspace_id);
     req.agentKey = keyRow;
     req.agent = agentRow;
     next();

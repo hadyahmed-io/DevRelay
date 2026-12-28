@@ -5,7 +5,9 @@
 ## 1. User Authentication & Session Security
 - **Password Hashing**: Passwords are hashed using Node's native `crypto.scryptSync` (`N=16384, r=8, p=1`) with a unique 16-byte cryptographic random salt per user and verified via constant-time `crypto.timingSafeEqual`.
 - **Session Tokens**: High-entropy 32-byte random session tokens (`dvr_sess_...`) are hashed with SHA-256 before persistence in the `sessions` table.
-- **Transport**: Delivered via `HttpOnly`, `SameSite=Lax` cookies (`devrelay_session`) and also supported via `Authorization: Bearer <token>` headers.
+- **Transport**: Delivered via `HttpOnly`, `SameSite=Lax` cookies (`devrelay_session`). The web app never keeps the token where scripts can read it.
+- **Local requests only**: requests must use a local host name (or one in `ALLOWED_HOSTS`) and come from DevRelay's own page, so other websites cannot use the API through your browser.
+- **Desktop sign-in**: the window proves itself with a secret kept in its data folder. Being on the same computer is not enough.
 
 ---
 
@@ -31,5 +33,5 @@ Every workspace route enforces membership and role permissions via `requireWorks
   - Rejects null bytes, control characters, drive prefixes (`C:`), UNC paths, and `..` traversal segments.
   - Normalizes backslashes to forward slashes and strips leading `./` or `/` so `./src//api/users.ts` and `src/api/users.ts` resolve to the exact same canonical path `src/api/users.ts`.
 - `validateWorkspaceDirectory` (`apps/api/src/utils/paths.ts`) canonicalizes project workspace directories via `fs.realpathSync` and blocks filesystem roots (`C:\`, `/`) and OS system directories (`C:\Windows`, `C:\Program Files`, `/etc`, `/usr`, etc.).
-- `LocalAgentRunner` (`apps/api/src/runner/local-runner.ts`) spawns CLI providers (`agy`, `codex`) with `shell: false`, strips internal server secrets (`SESSION_SECRET`) from child environments, enforces a maximum concurrent execution limit (`4`), and redacts sensitive tokens from all stdout/stderr/structured streams.
+- `LocalAgentRunner` (`apps/api/src/runner/local-runner.ts`) spawns CLI providers (`agy`, `codex`) with `shell: false`, strips DevRelay's own secrets from child environments, enforces a maximum concurrent execution limit (`4`), and redacts sensitive tokens from all stdout/stderr/structured streams.
 - `DevRelayMcpServer` (`apps/api/src/mcp/mcp-server.ts`) enforces strict workspace isolation (`actorContext.workspaceId`) and prevents agent identity spoofing across all 13 MCP tools.

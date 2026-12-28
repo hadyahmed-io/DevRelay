@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "DevRelay API — Collaboration & Coordination Platform for AI Coding Agents",
-    "version": "1.0.0",
-    "description": "REST and Server-Sent Events API for DevRelay. Coordinates external AI coding agents and human developers across shared codebases with atomic file claims, task state machines, structured handoffs, messaging, and audit timelines."
+    "title": "DevRelay Agent API",
+    "version": "2.0.0",
+    "description": "What an agent can do over HTTP. The web app uses further routes under /api/workspaces, which are not described here."
   },
   "servers": [
     {
@@ -27,11 +27,16 @@
     "schemas": {
       "ApiError": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
           "error": {
             "type": "object",
-            "required": ["code", "message"],
+            "required": [
+              "code",
+              "message"
+            ],
             "properties": {
               "code": {
                 "type": "string",
@@ -49,8 +54,12 @@
                   "INTERNAL_ERROR"
                 ]
               },
-              "message": { "type": "string" },
-              "details": { "type": "object" }
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object"
+              }
             }
           }
         }
@@ -58,68 +67,197 @@
       "AgentProfile": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "workspaceId": { "type": "string" },
-          "projectId": { "type": ["string", "null"] },
-          "displayName": { "type": "string" },
-          "agentType": { "type": "string" },
-          "capabilities": { "type": "array", "items": { "type": "string" } },
+          "id": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "agentType": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "status": {
             "type": "string",
-            "enum": ["Online", "Idle", "Working", "Blocked", "Offline"]
+            "enum": [
+              "Online",
+              "Idle",
+              "Working",
+              "Blocked",
+              "Offline"
+            ]
           },
-          "currentTaskId": { "type": ["string", "null"] },
-          "lastHeartbeatAt": { "type": ["string", "null"], "format": "date-time" },
-          "registeredAt": { "type": "string", "format": "date-time" }
+          "currentTaskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastHeartbeatAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "registeredAt": {
+            "type": "string",
+            "format": "date-time"
+          }
         }
       },
       "FileClaim": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "workspaceId": { "type": "string" },
-          "projectId": { "type": "string" },
-          "agentId": { "type": "string" },
-          "agentName": { "type": ["string", "null"] },
-          "taskId": { "type": ["string", "null"] },
-          "filePath": { "type": "string" },
-          "reason": { "type": "string" },
+          "id": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "agentName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filePath": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
           "status": {
             "type": "string",
-            "enum": ["active", "released", "expired", "revoked"]
+            "enum": [
+              "active",
+              "released",
+              "expired",
+              "revoked"
+            ]
           },
-          "claimedAt": { "type": "string", "format": "date-time" },
-          "renewedAt": { "type": "string", "format": "date-time" },
-          "expiresAt": { "type": "string", "format": "date-time" },
-          "releasedAt": { "type": ["string", "null"], "format": "date-time" }
+          "claimedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "renewedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "releasedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
         }
       },
       "HandoffReport": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "workspaceId": { "type": "string" },
-          "projectId": { "type": "string" },
-          "taskId": { "type": "string" },
-          "version": { "type": "integer" },
-          "fromAgentId": { "type": "string" },
-          "toAgentId": { "type": ["string", "null"] },
-          "summary": { "type": "string" },
-          "workCompleted": { "type": "string" },
-          "filesModified": { "type": "array", "items": { "type": "string" } },
-          "implementationDecisions": { "type": "string" },
-          "technicalAssumptions": { "type": "string" },
-          "testsExecuted": { "type": "string" },
-          "testResults": { "type": "string" },
-          "remainingWork": { "type": "string" },
-          "knownIssues": { "type": "string" },
-          "blockers": { "type": "string" },
-          "recommendedNextSteps": { "type": "string" },
+          "id": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "fromAgentId": {
+            "type": "string"
+          },
+          "toAgentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "workCompleted": {
+            "type": "string"
+          },
+          "filesModified": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "implementationDecisions": {
+            "type": "string"
+          },
+          "technicalAssumptions": {
+            "type": "string"
+          },
+          "testsExecuted": {
+            "type": "string"
+          },
+          "testResults": {
+            "type": "string"
+          },
+          "remainingWork": {
+            "type": "string"
+          },
+          "knownIssues": {
+            "type": "string"
+          },
+          "blockers": {
+            "type": "string"
+          },
+          "recommendedNextSteps": {
+            "type": "string"
+          },
           "status": {
             "type": "string",
-            "enum": ["pending", "acknowledged", "superseded"]
+            "enum": [
+              "pending",
+              "acknowledged",
+              "superseded"
+            ]
           },
-          "createdAt": { "type": "string", "format": "date-time" }
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
         }
       }
     }
@@ -129,45 +267,84 @@
       "get": {
         "summary": "Health check endpoint",
         "responses": {
-          "200": { "description": "Service is healthy" }
+          "200": {
+            "description": "Service is healthy"
+          }
         }
       }
     },
     "/api/agent/register": {
       "post": {
         "summary": "Register or bind an external coding agent",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["displayName"],
+                "required": [
+                  "displayName"
+                ],
                 "properties": {
-                  "displayName": { "type": "string", "example": "Demo Agent Alpha" },
-                  "agentType": { "type": "string", "example": "claude-code" },
-                  "projectId": { "type": ["string", "null"] },
+                  "displayName": {
+                    "type": "string",
+                    "example": "Demo Agent Alpha"
+                  },
+                  "agentType": {
+                    "type": "string",
+                    "example": "claude-code"
+                  },
+                  "projectId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "capabilities": {
                     "type": "array",
-                    "items": { "type": "string" },
-                    "example": ["typescript", "backend-api"]
+                    "items": {
+                      "type": "string"
+                    },
+                    "example": [
+                      "typescript",
+                      "backend-api"
+                    ]
                   },
                   "status": {
                     "type": "string",
-                    "enum": ["Online", "Idle", "Working", "Blocked"]
+                    "enum": [
+                      "Online",
+                      "Idle",
+                      "Working",
+                      "Blocked"
+                    ]
                   },
-                  "connectionInfo": { "type": "object" }
+                  "connectionInfo": {
+                    "type": "object"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Agent registered and marked active" },
+          "200": {
+            "description": "Agent registered and marked active"
+          },
           "401": {
             "description": "Invalid or revoked API key",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -175,7 +352,11 @@
     "/api/agent/heartbeat": {
       "post": {
         "summary": "Send agent presence heartbeat",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "requestBody": {
           "required": false,
           "content": {
@@ -185,50 +366,111 @@
                 "properties": {
                   "status": {
                     "type": "string",
-                    "enum": ["Online", "Idle", "Working", "Blocked"]
+                    "enum": [
+                      "Online",
+                      "Idle",
+                      "Working",
+                      "Blocked"
+                    ]
                   },
-                  "currentTaskId": { "type": ["string", "null"] },
-                  "connectionInfo": { "type": "object" }
+                  "currentTaskId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "connectionInfo": {
+                    "type": "object"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Heartbeat recorded" }
+          "200": {
+            "description": "Heartbeat recorded"
+          }
         }
       }
     },
     "/api/agent/me": {
       "get": {
         "summary": "Retrieve authenticated agent profile",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "responses": {
-          "200": { "description": "Agent profile returned" }
+          "200": {
+            "description": "Agent profile returned"
+          }
         }
       }
     },
     "/api/agent/tasks": {
       "get": {
         "summary": "List tasks in the agent's workspace or project",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "projectId", "in": "query", "schema": { "type": "string" } },
-          { "name": "status", "in": "query", "schema": { "type": "string" } },
-          { "name": "priority", "in": "query", "schema": { "type": "string" } },
-          { "name": "assignedToMe", "in": "query", "schema": { "type": "boolean" } }
+          {
+            "name": "projectId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "assignedToMe",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "List of tasks" }
+          "200": {
+            "description": "List of tasks"
+          }
         }
       }
     },
     "/api/agent/tasks/{taskId}/claim": {
       "post": {
         "summary": "Claim a task for the authenticated agent",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "content": {
@@ -236,25 +478,49 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "role": { "type": "string", "enum": ["primary", "collaborator", "reviewer"] },
-                  "startImmediately": { "type": "boolean" }
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "primary",
+                      "collaborator",
+                      "reviewer"
+                    ]
+                  },
+                  "startImmediately": {
+                    "type": "boolean"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Task claimed" },
-          "409": { "description": "Task is already exclusively assigned to another agent" }
+          "200": {
+            "description": "Task claimed"
+          },
+          "409": {
+            "description": "Task is already exclusively assigned to another agent"
+          }
         }
       }
     },
     "/api/agent/tasks/{taskId}/status": {
       "patch": {
         "summary": "Transition a task's status",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -262,7 +528,9 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["status"],
+                "required": [
+                  "status"
+                ],
                 "properties": {
                   "status": {
                     "type": "string",
@@ -277,36 +545,66 @@
                       "Cancelled"
                     ]
                   },
-                  "note": { "type": "string" }
+                  "note": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Task status transitioned" },
-          "400": { "description": "Invalid status transition" }
+          "200": {
+            "description": "Task status transitioned"
+          },
+          "400": {
+            "description": "Invalid status transition"
+          }
         }
       }
     },
     "/api/agent/tasks/{taskId}/context": {
       "get": {
         "summary": "Retrieve full task context including comments, handoffs, and active file claims",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Task context payload" }
+          "200": {
+            "description": "Task context payload"
+          }
         }
       }
     },
     "/api/agent/tasks/{taskId}/handoffs": {
       "post": {
         "summary": "Submit a structured context handoff report for a task",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
@@ -314,113 +612,263 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["summary", "workCompleted"],
+                "required": [
+                  "summary",
+                  "workCompleted"
+                ],
                 "properties": {
-                  "toAgentId": { "type": ["string", "null"] },
-                  "summary": { "type": "string" },
-                  "workCompleted": { "type": "string" },
-                  "filesModified": { "type": "array", "items": { "type": "string" } },
-                  "implementationDecisions": { "type": "string" },
-                  "technicalAssumptions": { "type": "string" },
-                  "testsExecuted": { "type": "string" },
-                  "testResults": { "type": "string" },
-                  "remainingWork": { "type": "string" },
-                  "knownIssues": { "type": "string" },
-                  "blockers": { "type": "string" },
-                  "recommendedNextSteps": { "type": "string" },
-                  "transferTaskOwnership": { "type": "boolean" },
-                  "nextTaskStatus": { "type": "string" }
+                  "toAgentId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "workCompleted": {
+                    "type": "string"
+                  },
+                  "filesModified": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "implementationDecisions": {
+                    "type": "string"
+                  },
+                  "technicalAssumptions": {
+                    "type": "string"
+                  },
+                  "testsExecuted": {
+                    "type": "string"
+                  },
+                  "testResults": {
+                    "type": "string"
+                  },
+                  "remainingWork": {
+                    "type": "string"
+                  },
+                  "knownIssues": {
+                    "type": "string"
+                  },
+                  "blockers": {
+                    "type": "string"
+                  },
+                  "recommendedNextSteps": {
+                    "type": "string"
+                  },
+                  "transferTaskOwnership": {
+                    "type": "boolean"
+                  },
+                  "nextTaskStatus": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": { "description": "Handoff created and versioned" }
+          "201": {
+            "description": "Handoff created and versioned"
+          }
         }
       }
     },
     "/api/agent/file-claims": {
       "post": {
         "summary": "Request an atomic exclusive file claim",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["projectId", "path"],
+                "required": [
+                  "projectId",
+                  "path"
+                ],
                 "properties": {
-                  "projectId": { "type": "string" },
-                  "path": { "type": "string", "example": "src/api/users.ts" },
-                  "taskId": { "type": ["string", "null"] },
-                  "reason": { "type": "string" },
-                  "leaseSeconds": { "type": "integer", "example": 1800 }
+                  "projectId": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "example": "src/api/users.ts"
+                  },
+                  "taskId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "leaseSeconds": {
+                    "type": "integer",
+                    "example": 1800
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": { "description": "Exclusive file claim granted" },
-          "200": { "description": "Existing claim by the same agent renewed idempotently" },
+          "201": {
+            "description": "Exclusive file claim granted"
+          },
+          "200": {
+            "description": "Existing claim by the same agent renewed idempotently"
+          },
           "409": {
             "description": "File is already claimed by another agent",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       },
       "get": {
         "summary": "List active or historical file claims",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "responses": {
-          "200": { "description": "List of file claims" }
+          "200": {
+            "description": "List of file claims"
+          }
         }
       }
     },
     "/api/agent/file-claims/{claimId}": {
       "delete": {
         "summary": "Release an active file claim",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "claimId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "claimId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "File claim released" }
+          "200": {
+            "description": "File claim released"
+          }
         }
       }
     },
     "/api/agent/file-claims/{claimId}/renew": {
       "post": {
         "summary": "Renew an active file claim lease",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "parameters": [
-          { "name": "claimId", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "claimId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "File claim renewed" }
+          "200": {
+            "description": "File claim renewed"
+          }
         }
       }
     },
     "/api/agent/messages": {
       "get": {
         "summary": "Retrieve agent messages",
-        "security": [{ "AgentApiKeyAuth": [] }],
-        "responses": { "200": { "description": "List of messages" } }
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of messages"
+          }
+        }
       },
       "post": {
         "summary": "Send an agent-to-agent, broadcast, or task message",
-        "security": [{ "AgentApiKeyAuth": [] }],
-        "responses": { "201": { "description": "Message created" } }
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Message created"
+          }
+        }
       }
     },
     "/api/agent/events": {
       "get": {
         "summary": "Subscribe to real-time Server-Sent Events for the agent's workspace",
-        "security": [{ "AgentApiKeyAuth": [] }],
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
         "responses": {
-          "200": { "description": "text/event-stream SSE feed" }
+          "200": {
+            "description": "text/event-stream SSE feed"
+          }
+        }
+      }
+    },
+    "/api/agent/handoffs/{handoffId}/acknowledge": {
+      "post": {
+        "summary": "Accept a handoff",
+        "security": [
+          {
+            "AgentApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "handoffId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handoff accepted"
+          }
         }
       }
     }

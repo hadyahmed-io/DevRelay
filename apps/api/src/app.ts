@@ -1,6 +1,6 @@
 import express from 'express';
-import cors from 'cors';
 import cookieParser from 'cookie-parser';
+import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
 import { authRouter } from './routes/auth-routes';
@@ -9,74 +9,53 @@ import { agentApiRouter } from './agent-api/agent-routes';
 import { OrchestrationController } from './controllers/orchestration-controller';
 import { requireUserAuth } from './auth/auth-middleware';
 import { errorHandler } from './middleware/error-handler';
+import { chunkedReplies, guardLocalApi, isAllowedOrigin, securityHeaders } from './middleware/security';
+import { APP_VERSION, findProjectFile } from './config';
 import { AppError } from './utils/errors';
 
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
 
-  const allowedOrigins = [
-    process.env.CORS_ORIGIN || 'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:5173',
-    'http://localhost:3001',
-    'http://127.0.0.1:3001',
-    'http://tauri.localhost',
-    'https://tauri.localhost',
-    'tauri://localhost',
-  ];
-
+  app.use('/api/mcp', chunkedReplies);
+  app.use(securityHeaders);
+  app.use(guardLocalApi);
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin)) {
-          callback(null, true);
-        } else {
-          callback(null, false);
-        }
-      },
-      credentials: true,
+    cors((req, callback) => {
+      const origin = req.headers.origin;
+      callback(null, {
+        origin: Boolean(origin && isAllowedOrigin(origin, req.headers.host)),
+        credentials: true,
+      });
     })
   );
-
   app.use(express.json({ limit: '512kb' }));
   app.use(cookieParser());
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    next();
-  });
 
   app.get('/api/health', (_req, res) => {
     res.status(200).json({
       status: 'ok',
       service: 'devrelay-api',
-      version: '2.0.0',
+      version: APP_VERSION,
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.get('/api/openapi.json', (_req, res) => {
-    const candidates = [
-      path.resolve(process.cwd(), 'docs/openapi.json'),
-      path.resolve(process.cwd(), '../../docs/openapi.json'),
-      path.resolve(__dirname, '../../../docs/openapi.json'),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        res.setHeader('Content-Type', 'application/json');
-        res.status(200).send(fs.readFileSync(candidate, 'utf-8'));
-        return;
-      }
+  app.get('/api/openapi.json', (_req, res, next) => {
+    const spec = findProjectFile('docs', 'openapi.json');
+    if (!spec) {
+      next(new AppError(404, 'NOT_FOUND', 'The API description is not included in this build.'));
+      return;
     }
-    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'OpenAPI spec not found.' } });
+    res.type('application/json').send(fs.readFileSync(spec, 'utf-8'));
   });
 
-  // Streamable HTTP Model Context Protocol (MCP) Server endpoint
+  // Model Context Protocol (Streamable HTTP)
   app.get('/api/mcp', OrchestrationController.handleMcpHttpJsonRpc);
   app.post('/api/mcp', OrchestrationController.handleMcpHttpJsonRpc);
 
-  // Desktop Native Runtime & Folder Dialog endpoints
+  // Things only the computer DevRelay runs on can do
+  app.post('/api/desktop/shutdown', OrchestrationController.shutdownFromDesktop);
   app.get('/api/desktop/runtime', requireUserAuth, OrchestrationController.getDesktopRuntime);
   app.put('/api/desktop/preferences', requireUserAuth, OrchestrationController.updateDesktopPreferences);
   app.post('/api/desktop/select-folder', requireUserAuth, OrchestrationController.selectFolderDialog);
@@ -90,23 +69,17 @@ export function createApp() {
     next(new AppError(404, 'NOT_FOUND', 'Requested API endpoint does not exist.'));
   });
 
-  // Serve production frontend bundle (apps/web/dist) when available
-  const webDistCandidates = [
-    path.resolve(process.cwd(), 'apps/web/dist'),
-    path.resolve(process.cwd(), '../web/dist'),
-    path.resolve(__dirname, '../../web/dist'),
-  ];
-  const webDistDir = webDistCandidates.find((dir) =>
-    fs.existsSync(path.join(dir, 'index.html'))
-  );
-  if (webDistDir) {
-    app.use(express.static(webDistDir));
+  const webIndex = findProjectFile('apps', 'web', 'dist', 'index.html');
+  if (webIndex) {
+    const webDir = path.dirname(webIndex);
+    app.use('/assets', express.static(path.join(webDir, 'assets'), { immutable: true, maxAge: '1y', fallthrough: false }));
+    app.use(express.static(webDir, { index: false }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(webDistDir, 'index.html'));
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(webIndex);
     });
   }
 
   app.use(errorHandler);
-
   return app;
 }

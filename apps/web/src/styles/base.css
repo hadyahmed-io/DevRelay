@@ -1,0 +1,87 @@
+@font-face {
+  font-family: Overpass; font-weight: 400 800; font-display: swap;
+  src: url('../assets/fonts/overpass-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: Overpass; font-weight: 400 800; font-display: swap;
+  src: url('../assets/fonts/overpass-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Overpass Mono'; font-display: swap;
+  src: url('../assets/fonts/overpass-mono-400-latin.woff2') format('woff2');
+}
+
+:root {
+  color-scheme: light;
+  --ground: #e9ecee;
+  --sheet: #fff;
+  --sunk: #f3f5f6;
+  --ink: #121517;
+  --soft: #4b5359;
+  --rule: #d3d8dc;
+  --edge: #7f888f;
+  --sign: #121517;
+  --sign-ink: #fff;
+  --sign-soft: #b9c1c6;
+  --sign-lift: #2b3135;
+  --link: #0b5394;
+  --bad: #ad1420;
+  --bad-soft: #fbe8e8;
+  --warn: #714800;
+  --warn-soft: #fbf0d6;
+  --good: #0a6640;
+  --good-soft: #e2f3e9;
+  --focus: #0b6bd3;
+  --select: #ffdf5c;
+  --on-line: #fff;
+  --l1: #0b5cad; --l2: #ad4508; --l3: #0a7044; --l4: #8a2f8f;
+  --l5: #7f5a00; --l6: #006b78; --l7: #b02468; --l8: #565a94;
+  --sans: Overpass, 'Segoe UI', 'Noto Sans Arabic', sans-serif;
+  --mono: 'Overpass Mono', Consolas, monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --shadow: 0 12px 32px -8px rgb(18 21 23 / 0.28);
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme='light']) {
+  color-scheme: dark;
+  --ground: #0f1214; --sheet: #191d20; --sunk: #13171a; --ink: #eef1f2; --soft: #aab3b9; --rule: #30373c; --edge: #788289;
+  --sign: #000; --sign-lift: #24292d; --link: #86bfff; --bad: #ff908c; --bad-soft: #3a1b1d; --warn: #f0c263; --warn-soft: #332810;
+  --good: #6fd6a2; --good-soft: #14301f; --focus: #86bfff; --select: #7a6200; --on-line: #0f1214; --shadow: 0 12px 32px -8px rgb(0 0 0 / 0.7);
+  --l1: #74b4ff; --l2: #ff9f61; --l3: #55d096; --l4: #df92e3; --l5: #e4ba45; --l6: #52c9d8; --l7: #ff8dbc; --l8: #adb2f2;
+} }
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ground: #0f1214; --sheet: #191d20; --sunk: #13171a; --ink: #eef1f2; --soft: #aab3b9; --rule: #30373c; --edge: #788289;
+  --sign: #000; --sign-lift: #24292d; --link: #86bfff; --bad: #ff908c; --bad-soft: #3a1b1d; --warn: #f0c263; --warn-soft: #332810;
+  --good: #6fd6a2; --good-soft: #14301f; --focus: #86bfff; --select: #7a6200; --on-line: #0f1214; --shadow: 0 12px 32px -8px rgb(0 0 0 / 0.7);
+  --l1: #74b4ff; --l2: #ff9f61; --l3: #55d096; --l4: #df92e3; --l5: #e4ba45; --l6: #52c9d8; --l7: #ff8dbc; --l8: #adb2f2;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scrollbar-color: var(--edge) transparent; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font: 400 15px/1.5 var(--sans); caret-color: var(--focus); -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--select); color: var(--ink); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+h1, h2, h3, p, ul, ol, dl, dd, pre { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+h1, h2, h3 { text-wrap: balance; line-height: 1.2; }
+h1 { font-size: 1.75rem; font-weight: 800; letter-spacing: -0.015em; }
+h2 { font-size: 1.125rem; font-weight: 800; }
+h3 { font-size: 1rem; font-weight: 600; }
+a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { text-decoration-thickness: 2px; }
+code, pre, .mono, .output { font-family: var(--mono); font-size: 0.875rem; font-variant-ligatures: none; }
+code { overflow-wrap: anywhere; }
+button, input, select, textarea { font: inherit; color: inherit; }
+time, td, .num { font-variant-numeric: tabular-nums; }
+.muted, .hint { color: var(--soft); }
+.hint { font-size: 0.875rem; line-height: 1.4; }
+.prose { max-width: 68ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}

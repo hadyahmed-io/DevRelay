@@ -65,6 +65,9 @@ export function mapFileClaimRow(row: FileClaimRow): FileClaimDTO {
   };
 }
 
+/** On Windows and macOS, src/App.ts and src/app.ts are the same file. */
+const SAME_FILE = process.platform === 'linux' ? '' : 'COLLATE NOCASE';
+
 export class FileClaimRepository {
   constructor(private readonly db: AppDatabase) {}
 
@@ -96,7 +99,7 @@ export class FileClaimRepository {
        LEFT JOIN projects p ON p.id = fc.project_id
        LEFT JOIN agents a ON a.id = fc.agent_id
        LEFT JOIN tasks t ON t.id = fc.task_id
-       WHERE fc.project_id = ? AND fc.file_path = ? AND fc.status = 'active'`,
+       WHERE fc.project_id = ? AND fc.file_path = ? ${SAME_FILE} AND fc.status = 'active'`,
       projectId,
       normalizedPath
     );

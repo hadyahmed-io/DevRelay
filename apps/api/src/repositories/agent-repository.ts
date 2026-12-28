@@ -135,6 +135,9 @@ export function mapAgentApiKeyRow(row: AgentApiKeyRow): AgentApiKeyDTO {
   };
 }
 
+/** Marks the short-lived key a run gets; it is not a key anyone created or can manage. */
+export const RUN_KEY_SCOPE = 'run';
+
 export class AgentRepository {
   constructor(private readonly db: AppDatabase) {}
 
@@ -284,15 +287,18 @@ export class AgentRepository {
       `SELECT a.*, w.heartbeat_timeout_seconds
        FROM agents a
        INNER JOIN workspaces w ON w.id = a.workspace_id
-       WHERE a.status != 'Offline'`
+       WHERE a.status != 'Offline' AND a.is_demo = 0
+         -- Agents DevRelay starts itself have no heartbeat; their process is watched directly.
+         AND NOT (a.provider_id IS NOT NULL AND a.last_heartbeat_at IS NULL)
+         AND NOT EXISTS (
+           SELECT 1 FROM executions e
+           WHERE e.agent_id = a.id AND e.status IN ('queued', 'starting', 'running')
+         )`
     );
 
     const newlyOffline: AgentRow[] = [];
 
     for (const agent of activeAgents) {
-      // Do not mark an agent offline if it currently has a running local execution
-      if (agent.active_execution_id) continue;
-
       const timeoutMs = (agent.heartbeat_timeout_seconds || 60) * 1000;
       const lastBeatMs = agent.last_heartbeat_at
         ? new Date(agent.last_heartbeat_at).getTime()
@@ -368,9 +374,10 @@ export class AgentRepository {
       `SELECT k.*, a.display_name AS agent_display_name
        FROM agent_api_keys k
        LEFT JOIN agents a ON a.id = k.agent_id
-       WHERE k.workspace_id = ?
+       WHERE k.workspace_id = ? AND k.scopes != ?
        ORDER BY k.created_at DESC`,
-      workspaceId
+      workspaceId,
+      JSON.stringify([RUN_KEY_SCOPE])
     );
   }
 

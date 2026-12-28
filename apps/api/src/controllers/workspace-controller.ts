@@ -6,6 +6,8 @@ import { AgentService } from '../services/agent-service';
 import { TaskService } from '../services/task-service';
 import { FileClaimService } from '../services/file-claim-service';
 import { CoordinationService } from '../services/coordination-service';
+import { DashboardService } from '../services/dashboard-service';
+import { DemoService } from '../services/demo-service';
 import {
   AddWorkspaceMemberSchema,
   CreateAgentApiKeySchema,
@@ -26,7 +28,7 @@ import {
   UpdateWorkspaceMemberSchema,
   UpdateWorkspaceSchema,
 } from '../validation/schemas';
-import { eventBroker } from '../events/event-broker';
+import { eventBroker, openEventStream } from '../events/event-broker';
 import { newId } from '../utils/crypto';
 import { AppError } from '../utils/errors';
 
@@ -56,7 +58,7 @@ export class WorkspaceController {
   public static loadDemoWorkspace(req: Request, res: Response, next: NextFunction): void {
     try {
       const wsService = new WorkspaceService(getDb());
-      const workspace = wsService.loadDemoWorkspace(req.user!.id);
+      const workspace = new DemoService(getDb()).loadDemoWorkspace(req.user!.id);
       const workspaces = wsService.listWorkspacesForUser(req.user!.id);
       res.status(201).json({ workspace, workspaces });
     } catch (err) {
@@ -66,170 +68,16 @@ export class WorkspaceController {
 
   public static resetDemoWorkspaces(req: Request, res: Response, next: NextFunction): void {
     try {
-      const wsService = new WorkspaceService(getDb());
-      const result = wsService.resetDemoWorkspaces(req.user!.id);
+      const result = new DemoService(getDb()).resetDemoWorkspaces(req.user!.id);
       res.status(200).json(result);
     } catch (err) {
       next(err);
     }
   }
 
-  public static async runLiveDemoScenario(
-    req: Request,
-    res: Response,
-    next: NextFunction
-  ): Promise<void> {
+  public static runLiveDemoScenario(req: Request, res: Response, next: NextFunction): void {
     try {
-      const workspaceId = req.params.workspaceId;
-      const userId = req.user!.id;
-      const db = getDb();
-      const wsService = new WorkspaceService(db);
-      const projService = new ProjectService(db);
-      const agentService = new AgentService(db);
-      const taskService = new TaskService(db);
-
-      wsService.requireMembership(workspaceId, userId, 'Member');
-
-      const baseUrl = `${req.protocol}://${req.get('host')}`;
-      const { DevRelayAgentClient } = await import('@devrelay/agent-client');
-
-      const existingProjects = projService.listProjects(workspaceId, userId);
-      const project =
-        existingProjects[0] ??
-        projService.createProject(workspaceId, userId, {
-          name: 'Portfolio Website (Demo Scenario)',
-          description: 'Project created for the two-agent coordination scenario.',
-          repositoryUrl: 'https://github.com/example/portfolio-website',
-          defaultBranch: 'main',
-          techTags: ['TypeScript', 'React', 'Node.js'],
-        });
-
-      const keyAlpha = agentService.createApiKey(workspaceId, userId, {
-        name: 'Demo Agent Alpha Scenario Key',
-      });
-      const keyBeta = agentService.createApiKey(workspaceId, userId, {
-        name: 'Demo Agent Beta Scenario Key',
-      });
-
-      const alphaClient = new DevRelayAgentClient({
-        baseUrl,
-        apiKey: keyAlpha.rawApiKey,
-      });
-      const betaClient = new DevRelayAgentClient({
-        baseUrl,
-        apiKey: keyBeta.rawApiKey,
-      });
-
-      const steps: string[] = [];
-
-      const alpha = await alphaClient.register({
-        displayName: 'Demo Agent Alpha',
-        agentType: 'demo-agent',
-        projectId: project.id,
-        capabilities: ['backend-api', 'typescript', 'testing'],
-        status: 'Online',
-      });
-      steps.push(`1. Demo Agent Alpha registered (${alpha.id})`);
-
-      const beta = await betaClient.register({
-        displayName: 'Demo Agent Beta',
-        agentType: 'demo-agent',
-        projectId: project.id,
-        capabilities: ['security-audit', 'rbac', 'integration'],
-        status: 'Online',
-      });
-      steps.push(`2. Demo Agent Beta registered (${beta.id})`);
-
-      await alphaClient.heartbeat({ status: 'Online' });
-      await betaClient.heartbeat({ status: 'Online' });
-      steps.push('3. Both Demo Agents sent heartbeats');
-
-      const task = taskService.createTask(
-        workspaceId,
-        { userId },
-        {
-          projectId: project.id,
-          title: 'Refactor user authentication & RBAC handlers in src/api/users.ts',
-          description: 'Executed by the deterministic two-agent coordination scenario.',
-          priority: 'High',
-          status: 'Ready',
-          acceptanceCriteria: ['Update src/api/users.ts', 'Verify role authorization'],
-          labels: ['demo-scenario', 'api'],
-        }
-      );
-      steps.push(`4. Developer created task "${task.title}"`);
-
-      await alphaClient.claimTask(task.id, { role: 'primary', startImmediately: true });
-      steps.push('5. Demo Agent Alpha claimed task and started work');
-
-      const alphaClaim = await alphaClient.claimFile({
-        projectId: project.id,
-        path: 'src/api/users.ts',
-        taskId: task.id,
-        reason: 'Refactoring user endpoints',
-      });
-      steps.push('6. Demo Agent Alpha claimed exclusive lock on src/api/users.ts');
-
-      const betaAttempt = await betaClient.claimFile({
-        projectId: project.id,
-        path: 'src/api/users.ts',
-        taskId: task.id,
-        reason: 'Concurrent modification attempt',
-      });
-      steps.push(
-        `7-8. Demo Agent Beta claim on src/api/users.ts rejected (${
-          !betaAttempt.granted ? betaAttempt.message : 'unexpected'
-        })`
-      );
-
-      const handoff = await alphaClient.submitHandoff(task.id, {
-        toAgentId: beta.id,
-        summary: 'Completed endpoint refactoring in src/api/users.ts; ready for RBAC verification.',
-        workCompleted: 'Implemented route handlers and Zod input validation.',
-        filesModified: ['src/api/users.ts'],
-        implementationDecisions: 'Enforced workspace-scoped repository queries.',
-        technicalAssumptions: 'Session middleware validates token prior to controller.',
-        testsExecuted: 'vitest run tests/users.test.ts',
-        testResults: 'All unit assertions passed',
-        remainingWork: 'Complete final RBAC integration review and mark task Completed.',
-        recommendedNextSteps: 'Acknowledge handoff, claim src/api/users.ts, and complete review.',
-        transferTaskOwnership: true,
-        nextTaskStatus: 'In Review',
-      });
-      steps.push(`9. Demo Agent Alpha submitted Handoff v${handoff.version} to Demo Agent Beta`);
-
-      if (alphaClaim.granted) {
-        await alphaClient.releaseFileClaim(alphaClaim.claim.id);
-      }
-      steps.push('10. Demo Agent Alpha released file claim on src/api/users.ts');
-
-      const ctx = await betaClient.getTaskContext(task.id);
-      if (ctx.latestHandoff) {
-        await betaClient.acknowledgeHandoff(ctx.latestHandoff.id);
-      }
-      const betaClaim = await betaClient.claimFile({
-        projectId: project.id,
-        path: 'src/api/users.ts',
-        taskId: task.id,
-        reason: 'Final RBAC verification after handoff',
-      });
-      await betaClient.updateTaskStatus(
-        task.id,
-        'Completed',
-        'Handoff verified and RBAC integration complete.'
-      );
-      if (betaClaim.granted) {
-        await betaClient.releaseFileClaim(betaClaim.claim.id);
-      }
-      steps.push('11-12. Demo Agent Beta retrieved handoff, claimed file, completed task, and logged activity.');
-
-      res.status(200).json({
-        completed: true,
-        steps,
-        projectId: project.id,
-        taskId: task.id,
-        handoffId: handoff.id,
-      });
+      res.status(200).json(new DemoService(getDb()).runScenario(req.params.workspaceId, req.user!.id));
     } catch (err) {
       next(err);
     }
@@ -268,8 +116,7 @@ export class WorkspaceController {
 
   public static getDashboard(req: Request, res: Response, next: NextFunction): void {
     try {
-      const wsService = new WorkspaceService(getDb());
-      const summary = wsService.getDashboardSummary(req.params.workspaceId, req.user!.id);
+      const summary = new DashboardService(getDb()).getSummary(req.params.workspaceId, req.user!.id);
       res.status(200).json(summary);
     } catch (err) {
       next(err);
@@ -282,29 +129,13 @@ export class WorkspaceController {
       const wsService = new WorkspaceService(getDb());
       wsService.requireMembership(req.params.workspaceId, req.user!.id, 'Viewer');
 
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-
-      const lastEventIdHeader = req.headers['last-event-id'] || req.query.lastEventId;
-      const lastEventId = lastEventIdHeader ? Number(lastEventIdHeader) : undefined;
-
+      const lastEventId = req.headers['last-event-id'];
+      openEventStream(res);
       const cleanup = eventBroker.addClient(
-        {
-          clientId: newId('sse_usr'),
-          workspaceId: req.params.workspaceId,
-          userId: req.user!.id,
-          res,
-        },
-        lastEventId
+        { clientId: newId('sse_usr'), workspaceId: req.params.workspaceId, userId: req.user!.id, res },
+        typeof lastEventId === 'string' ? lastEventId : undefined
       );
-
-      req.on('close', () => {
-        cleanup();
-      });
+      req.on('close', cleanup);
     } catch (err) {
       next(err);
     }
@@ -877,7 +708,7 @@ export class WorkspaceController {
           eventType: typeof req.query.eventType === 'string' ? req.query.eventType : undefined,
           fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined,
           toDate: typeof req.query.toDate === 'string' ? req.query.toDate : undefined,
-          limit: req.query.limit ? Number(req.query.limit) : 150,
+          limit: Number(req.query.limit) || 150,
         }
       );
       res.status(200).json({ events });

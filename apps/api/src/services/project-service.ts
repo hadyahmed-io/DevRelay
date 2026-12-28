@@ -4,11 +4,12 @@ import { TaskRepository } from '../repositories/task-repository';
 import { AgentRepository, mapAgentRow } from '../repositories/agent-repository';
 import { FileClaimRepository, mapFileClaimRow } from '../repositories/file-claim-repository';
 import { CoordinationRepository, mapActivityEventRow } from '../repositories/coordination-repository';
-import { WorkspaceService } from './workspace-service';
+import { assertNoActiveRuns, WorkspaceService } from './workspace-service';
 import { ActivityService } from './activity-service';
 import { ProjectStatus } from '../validation/schemas';
 import { AppError } from '../utils/errors';
 import { newId } from '../utils/crypto';
+import { validateWorkspaceDirectory } from '../utils/paths';
 
 export class ProjectService {
   private readonly projectRepo: ProjectRepository;
@@ -88,7 +89,7 @@ export class ProjectService {
       workspace_id: workspaceId,
       name: input.name,
       description: input.description ?? '',
-      workspace_path: input.workspacePath ?? null,
+      workspace_path: input.workspacePath ? validateWorkspaceDirectory(input.workspacePath) : null,
       repository_url: input.repositoryUrl ?? null,
       default_branch: input.defaultBranch ?? 'main',
       tech_tags: JSON.stringify(input.techTags ?? []),
@@ -108,8 +109,8 @@ export class ProjectService {
       eventType: 'project.created',
       title: `Created project "${dto.name}"`,
       description: dto.workspacePath
-        ? `Workspace: ${dto.workspacePath}`
-        : dto.description || `Default branch: ${dto.defaultBranch || 'main'}`,
+        ? dto.workspacePath
+        : dto.description,
     });
 
     return dto;
@@ -135,7 +136,7 @@ export class ProjectService {
     const updated = this.projectRepo.updateProject(workspaceId, projectId, {
       name: updates.name,
       description: updates.description,
-      workspacePath: updates.workspacePath,
+      workspacePath: updates.workspacePath ? validateWorkspaceDirectory(updates.workspacePath) : updates.workspacePath,
       repositoryUrl: updates.repositoryUrl,
       defaultBranch: updates.defaultBranch,
       techTags: updates.techTags ? JSON.stringify(updates.techTags) : undefined,
@@ -168,6 +169,7 @@ export class ProjectService {
       throw new AppError(404, 'NOT_FOUND', 'Project not found in workspace.');
     }
 
+    assertNoActiveRuns(this.db, 'project_id', projectId, 'deleting this project');
     this.projectRepo.deleteProject(workspaceId, projectId);
 
     this.activityService.recordEvent({

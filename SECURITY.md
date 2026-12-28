@@ -28,7 +28,7 @@ DevRelay is a local desktop application and multi-agent coordination platform th
 1. **Process Execution Hardening**:
    - All child processes are launched via `child_process.spawn` with `shell: false` and explicit argument arrays.
    - Model identifiers are validated against strict allowlist patterns (`/^[a-zA-Z0-9._:-]{1,100}$/`) to prevent flag injection.
-   - Internal server secrets (e.g. `SESSION_SECRET`) are stripped from child process environments prior to spawning CLI agents.
+   - DevRelay's own secrets (the desktop sign-in secret and agent keys) are stripped from child process environments prior to spawning CLI agents.
    - Concurrent executions are capped (`MAX_CONCURRENT_EXECUTIONS = 4`), and timeouts/cancellations terminate the full process tree (`taskkill /PID <pid> /T /F` on Windows).
 
 2. **Workspace & Path Traversal Protection**:
@@ -38,7 +38,8 @@ DevRelay is a local desktop application and multi-agent coordination platform th
 3. **Authentication, Session & API Key Security**:
    - User passwords are hashed with `crypto.scryptSync` and a unique 16-byte random salt, verified using `crypto.timingSafeEqual`.
    - User session tokens (`dvrs_...`) and agent API keys (`dvr_live_...`) are stored only as SHA-256 digests in SQLite.
-   - Local desktop session bootstrap (`/api/auth/desktop-bootstrap`) and unauthenticated local MCP bridge requests are restricted to loopback addresses (`127.0.0.1` / `::1`) and rate-limited.
+   - The desktop window signs in with a secret from its data folder. MCP requests need an agent key or a signed-in user.
+   - Requests from other websites or unknown host names are refused.
 
 4. **Model Context Protocol (MCP) Isolation**:
    - Every MCP tool execution enforces workspace boundary isolation (`actorContext.workspaceId`) and rejects cross-workspace requests (`403 FORBIDDEN`).

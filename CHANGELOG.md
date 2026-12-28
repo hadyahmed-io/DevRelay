@@ -2,6 +2,27 @@
 
 All notable changes to **DevRelay** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- New interface for every page, in light and dark, from phone width up. Each agent is drawn as a line, and Overview shows activity, runs and handoffs along it.
+- Pages were merged: Coordination into Overview, Analytics into Activity, Providers and Runner & MCP into Tools. Old addresses still lead to the right page.
+- The stdio MCP server is now a small bridge to the running server, so both follow the same rules.
+- The installed app contains its server in one bundle and keeps its data in its own folder. It no longer looks for a project folder.
+- Tailwind was removed.
+
+### Fixed
+- One person reading a message marked it read for everyone.
+- Failed runs were easy to miss. They now appear under "Needs you".
+- MCP replies broke on computers where a security program rewrites addresses ending in `/mcp`.
+- Creating something from a link could cancel the move to the new item.
+- Type checking and the web test, which did not pass.
+
+### Security
+- Other websites and unknown host names can no longer reach the API.
+- Being on the same computer is no longer enough to sign in as the desktop user or to call MCP.
+- The session token is no longer kept in browser storage.
+
 ## [2.0.0] — 2026-11-05
 
 ### Added

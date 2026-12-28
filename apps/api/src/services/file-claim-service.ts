@@ -50,9 +50,8 @@ export class FileClaimService {
         taskId: dto.taskId,
         agentId: dto.agentId,
         eventType: 'file.expired',
-        title: `File claim expired on "${dto.filePath}"`,
+        title: `The claim on ${dto.filePath} ran out`,
         description: `Previously held by ${dto.agentName || dto.agentId} in ${dto.projectName || dto.projectId}`,
-        metadata: { claim: dto },
       });
 
       this.activityService.notify({
@@ -61,7 +60,7 @@ export class FileClaimService {
         type: 'file.expired',
         title: `File claim expired: ${dto.filePath}`,
         message: `Your lease on ${dto.filePath} expired at ${dto.expiresAt}. Renew or re-claim before editing.`,
-        link: '/file-claims',
+        link: '/files',
         metadata: { claimId: dto.id, filePath: dto.filePath },
       });
     }
@@ -126,16 +125,15 @@ export class FileClaimService {
     const nowIso = new Date(nowMs).toISOString();
     const expiresIso = new Date(nowMs + leaseSec * 1000).toISOString();
 
+    this.sweepExpiredClaims(nowIso, workspaceId);
+
     let conflictClaim: FileClaimRow | undefined;
     let grantedRow: FileClaimRow | undefined;
     let wasRenewed = false;
 
     // Atomic transaction with BEGIN IMMEDIATE
     this.db.transaction(() => {
-      // 1. Expire any overdue active claims first
-      this.fileClaimRepo.expireOverdueClaims(nowIso, workspaceId);
-
-      // 2. Check if an active claim exists on (projectId, normalizedPath)
+      // Check if an active claim exists on (projectId, normalizedPath)
       const existing = this.fileClaimRepo.findActiveByProjectAndPath(
         input.projectId,
         normalizedPath
@@ -160,7 +158,7 @@ export class FileClaimService {
         }
       }
 
-      // 3. Insert new exclusive claim (enforced by idx_file_claims_active_unique)
+      // Insert new exclusive claim (enforced by idx_file_claims_active_unique)
       grantedRow = this.fileClaimRepo.insertClaim({
         id: newId('clm'),
         workspace_id: workspaceId,
@@ -189,10 +187,10 @@ export class FileClaimService {
         agentId,
         userId: input.actorUserId ?? null,
         eventType: 'file.conflict',
-        title: `Rejected conflicting file claim on "${normalizedPath}" by ${agent.display_name}`,
-        description: `File is currently locked by ${conflictDto.agentName || conflictDto.agentId}${
+        title: `${agent.display_name} was refused ${normalizedPath}`,
+        description: `${conflictDto.agentName || conflictDto.agentId} holds it${
           conflictDto.taskTitle ? ` for task "${conflictDto.taskTitle}"` : ''
-        } until ${conflictDto.expiresAt}.`,
+        }.`,
         metadata: {
           requestedByAgentId: agentId,
           requestedByAgentName: agent.display_name,
@@ -207,13 +205,24 @@ export class FileClaimService {
         type: 'file.conflict',
         title: `File claim conflict prevented on ${normalizedPath}`,
         message: `${agent.display_name} attempted to claim ${normalizedPath} while you hold the active lock.`,
-        link: '/file-claims',
+        link: '/files',
         metadata: {
           filePath: normalizedPath,
           requestingAgentId: agentId,
           requestingAgentName: agent.display_name,
         },
       });
+      this.activityService.notifyPeople(
+        'fileConflicts',
+        {
+          workspaceId,
+          type: 'file.conflict',
+          title: `${agent.display_name} was refused ${normalizedPath}`,
+          message: `${conflictDto.agentName || 'Another agent'} already holds this file in ${project.name}.`,
+          link: '/files',
+        },
+        { exceptUserId: input.actorUserId }
+      );
 
       throw new AppError(
         409,
@@ -253,10 +262,9 @@ export class FileClaimService {
       userId: input.actorUserId ?? null,
       eventType: wasRenewed ? 'file.renewed' : 'file.claimed',
       title: wasRenewed
-        ? `Agent "${agent.display_name}" renewed file claim on "${dto.filePath}"`
-        : `Agent "${agent.display_name}" claimed exclusive lock on "${dto.filePath}"`,
-      description: `Project: ${project.name}${dto.taskTitle ? ` | Task: ${dto.taskTitle}` : ''} | Expires: ${dto.expiresAt}`,
-      metadata: { claim: dto, renewed: wasRenewed },
+        ? `${agent.display_name} extended the claim on ${dto.filePath}`
+        : `${agent.display_name} claimed ${dto.filePath}`,
+      description: dto.taskTitle ? `For "${dto.taskTitle}"` : dto.reason,
     });
 
     if (!wasRenewed) {
@@ -266,7 +274,7 @@ export class FileClaimService {
         type: 'file.claimed',
         title: `File lock granted: ${dto.filePath}`,
         message: `Exclusive lock on ${dto.filePath} in ${project.name} granted until ${dto.expiresAt}.`,
-        link: '/file-claims',
+        link: '/files',
         metadata: { claimId: dto.id, filePath: dto.filePath },
       });
     }
@@ -298,8 +306,8 @@ export class FileClaimService {
     const leaseSec = leaseSeconds ?? workspace.default_claim_lease_seconds ?? 1800;
     const expiresIso = new Date(nowMs + leaseSec * 1000).toISOString();
 
+    this.sweepExpiredClaims(nowIso, workspaceId);
     const updated = this.db.transaction(() => {
-      this.fileClaimRepo.expireOverdueClaims(nowIso, workspaceId);
       const existing = this.fileClaimRepo.findById(workspaceId, claimId);
       if (!existing) {
         throw new AppError(404, 'NOT_FOUND', 'File claim not found in workspace.');
@@ -327,9 +335,7 @@ export class FileClaimService {
       agentId: dto.agentId,
       userId: actor.userId ?? null,
       eventType: 'file.renewed',
-      title: `Renewed file claim on "${dto.filePath}"`,
-      description: `New expiration: ${dto.expiresAt}`,
-      metadata: { claim: dto },
+      title: `Extended the claim on ${dto.filePath}`,
     });
 
     return dto;
@@ -346,13 +352,11 @@ export class FileClaimService {
 
     const nowIso = new Date().toISOString();
 
+    let alreadyClosed = false;
     const released = this.db.transaction(() => {
       const existing = this.fileClaimRepo.findById(workspaceId, claimId);
       if (!existing) {
         throw new AppError(404, 'NOT_FOUND', 'File claim not found in workspace.');
-      }
-      if (existing.status !== 'active') {
-        return existing;
       }
       if (actor.agentId && existing.agent_id !== actor.agentId) {
         throw new AppError(
@@ -362,11 +366,15 @@ export class FileClaimService {
         );
       }
 
-      const newStatus = actor.userId && existing.agent_id !== actor.agentId ? 'released' : 'released';
-      return this.fileClaimRepo.releaseClaim(workspaceId, claimId, newStatus, nowIso)!;
+      if (existing.status !== 'active') {
+        alreadyClosed = true;
+        return existing;
+      }
+      return this.fileClaimRepo.releaseClaim(workspaceId, claimId, 'released', nowIso)!;
     });
 
     const dto = mapFileClaimRow(released);
+    if (alreadyClosed) return dto;
 
     this.activityService.recordEvent({
       workspaceId,
@@ -375,9 +383,8 @@ export class FileClaimService {
       agentId: dto.agentId,
       userId: actor.userId ?? null,
       eventType: 'file.released',
-      title: `Released file claim on "${dto.filePath}"`,
+      title: `Released ${dto.filePath}`,
       description: `Previously locked by ${dto.agentName || dto.agentId} in ${dto.projectName || dto.projectId}`,
-      metadata: { claim: dto },
     });
 
     this.activityService.notify({
@@ -386,10 +393,35 @@ export class FileClaimService {
       type: 'file.released',
       title: `File lock released: ${dto.filePath}`,
       message: `Lock on ${dto.filePath} has been released and is now available to other agents.`,
-      link: '/file-claims',
+      link: '/files',
       metadata: { claimId: dto.id, filePath: dto.filePath },
     });
 
     return dto;
+  }
+
+  /** Releases what an agent (or everyone) still holds for a task, or everything an agent holds. */
+  public releaseWhere(
+    workspaceId: string,
+    match: { taskId?: string; agentId?: string },
+    actor: { userId?: string | null } = {}
+  ): number {
+    const claims = this.fileClaimRepo
+      .listByWorkspace(workspaceId, { status: 'active', agentId: match.agentId })
+      .filter((claim) => !match.taskId || claim.task_id === match.taskId);
+    const nowIso = new Date().toISOString();
+    for (const claim of claims) {
+      this.fileClaimRepo.releaseClaim(workspaceId, claim.id, 'released', nowIso);
+      this.activityService.recordEvent({
+        workspaceId,
+        projectId: claim.project_id,
+        taskId: claim.task_id,
+        agentId: claim.agent_id,
+        userId: actor.userId ?? null,
+        eventType: 'file.released',
+        title: `Released ${claim.file_path}`,
+      });
+    }
+    return claims.length;
   }
 }

@@ -2,32 +2,43 @@ import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { AppDatabase } from '../db/database';
 import {
+  buildChildEnv,
+  isReadOnlyRun,
+  killProcessTree,
   ProviderRegistryService,
   redactSensitiveText,
 } from '../providers/provider-registry';
-import { ExecutionPermissions, ExecutionStatus, ProviderId } from '../validation/schemas';
+import {
+  ExecutionPermissions,
+  ExecutionStatus,
+  ProviderId,
+  RunnerPolicy,
+  TaskStatus,
+} from '../validation/schemas';
 import { TaskRepository } from '../repositories/task-repository';
 import { ProjectRepository } from '../repositories/project-repository';
-import { AgentRepository } from '../repositories/agent-repository';
+import { AgentRepository, RUN_KEY_SCOPE } from '../repositories/agent-repository';
 import { FileClaimRepository, mapFileClaimRow } from '../repositories/file-claim-repository';
-import { CoordinationRepository, mapHandoffRow, mapMessageRow } from '../repositories/coordination-repository';
+import {
+  clampLimit,
+  CoordinationRepository,
+  mapHandoffRow,
+  mapMessageRow,
+} from '../repositories/coordination-repository';
 import { FileClaimService } from '../services/file-claim-service';
 import { TaskService } from '../services/task-service';
 import { ActivityService } from '../services/activity-service';
 import { eventBroker } from '../events/event-broker';
-import { newId } from '../utils/crypto';
+import { generateAgentApiKey, newId } from '../utils/crypto';
 import { AppError } from '../utils/errors';
 import { validateWorkspaceDirectory } from '../utils/paths';
+import { logger } from '../utils/logger';
+import { APP_VERSION, getLocalBaseUrl } from '../config';
 
 const MAX_CONCURRENT_EXECUTIONS = 4;
-
-function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
-  delete childEnv.SESSION_SECRET;
-  return childEnv;
-}
 
 export interface ExecutionRow {
   id: string;
@@ -94,9 +105,7 @@ export interface ExecutionDTO {
   exitCode: number | null;
   errorMessage: string | null;
   promptContext: string;
-  promptSnapshot: string;
   resultSummary: string;
-  outputSummary: string;
   filesModified: string[];
   stdoutLog: string;
   stderrLog: string;
@@ -105,7 +114,6 @@ export interface ExecutionDTO {
   durationMs: number | null;
   timeoutSeconds: number;
   createdByUserId: string | null;
-  startedByUserId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -119,7 +127,6 @@ export interface ExecutionEventDTO {
   source: 'process' | 'system';
   eventType: string;
   line: string;
-  content: string;
   structured: Record<string, unknown> | null;
   createdAt: string;
 }
@@ -128,7 +135,6 @@ export interface RunnerStatusDTO {
   id: string;
   name: string;
   host: string;
-  hostname: string;
   platform: string;
   arch: string;
   version: string;
@@ -147,7 +153,7 @@ function mapExecutionRow(row: ExecutionRow): ExecutionDTO {
   let args: string[] = [];
   let permissions: ExecutionPermissions = {
     mode: 'accept-edits',
-    sandbox: false,
+    sandbox: true,
     allowFileEdits: true,
     autoClaimFiles: true,
     timeoutSeconds: 300,
@@ -190,9 +196,7 @@ function mapExecutionRow(row: ExecutionRow): ExecutionDTO {
     exitCode: row.exit_code,
     errorMessage: row.error_message,
     promptContext: row.prompt_context,
-    promptSnapshot: row.prompt_context,
     resultSummary: row.result_summary,
-    outputSummary: row.result_summary,
     filesModified,
     stdoutLog: row.stdout_log,
     stderrLog: row.stderr_log,
@@ -201,7 +205,6 @@ function mapExecutionRow(row: ExecutionRow): ExecutionDTO {
     durationMs: row.duration_ms,
     timeoutSeconds: row.timeout_seconds,
     createdByUserId: row.created_by_user_id,
-    startedByUserId: row.created_by_user_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -229,92 +232,82 @@ function mapExecutionEventRow(row: ExecutionEventRow): ExecutionEventDTO {
     source,
     eventType: row.event_type,
     line: row.line,
-    content: row.line,
     structured,
     createdAt: row.created_at,
   };
 }
 
 const IGNORED_DIRS = new Set([
-  'node_modules',
-  '.git',
-  'dist',
-  'build',
-  'target',
-  '.next',
-  '.turbo',
-  '.cache',
-  'coverage',
+  'node_modules', '.git', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage', '.venv', 'venv', '__pycache__',
 ]);
+const MAX_SNAPSHOT_FILES = 20_000;
 
-function snapshotDirectoryFiles(rootDir: string, maxFiles = 2500): Map<string, { mtimeMs: number; size: number }> {
-  const map = new Map<string, { mtimeMs: number; size: number }>();
+interface FolderSnapshot {
+  files: Map<string, string>;
+  complete: boolean;
+}
 
-  function walk(currentDir: string, depth: number) {
-    if (depth > 6 || map.size >= maxFiles) return;
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+/** Records size and time of every file, to work out afterwards which ones a run changed. */
+export async function snapshotFolder(rootDir: string, maxFiles = MAX_SNAPSHOT_FILES): Promise<FolderSnapshot> {
+  const files = new Map<string, string>();
+  const folders = [rootDir];
+  while (folders.length > 0) {
+    const folder = folders.pop()!;
+    const entries = await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => []);
+    const found: string[] = [];
     for (const entry of entries) {
-      if (map.size >= maxFiles) break;
-      if (IGNORED_DIRS.has(entry.name)) continue;
-      const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath, depth + 1);
+        if (!IGNORED_DIRS.has(entry.name)) folders.push(path.join(folder, entry.name));
       } else if (entry.isFile()) {
-        try {
-          const stat = fs.statSync(fullPath);
-          const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
-          map.set(relPath, { mtimeMs: Math.round(stat.mtimeMs), size: stat.size });
-        } catch {
-          // ignore transient files
-        }
+        found.push(path.join(folder, entry.name));
       }
     }
+    if (files.size + found.length > maxFiles) return { files, complete: false };
+    await Promise.all(
+      found.map(async (file) => {
+        const stat = await fs.promises.stat(file).catch(() => null);
+        if (stat) files.set(path.relative(rootDir, file).replace(/\\/g, '/'), `${stat.mtimeMs}:${stat.size}`);
+      })
+    );
   }
-
-  walk(rootDir, 0);
-  return map;
+  return { files, complete: true };
 }
 
-function diffSnapshots(
-  before: Map<string, { mtimeMs: number; size: number }>,
-  after: Map<string, { mtimeMs: number; size: number }>
-): string[] {
-  const modified: string[] = [];
-  for (const [relPath, statAfter] of after.entries()) {
-    const statBefore = before.get(relPath);
-    if (!statBefore) {
-      modified.push(`${relPath} (created)`);
-    } else if (statBefore.mtimeMs !== statAfter.mtimeMs || statBefore.size !== statAfter.size) {
-      modified.push(relPath);
+export function diffSnapshots(before: FolderSnapshot, after: FolderSnapshot): string[] {
+  const changed: string[] = [];
+  for (const [file, mark] of after.files) {
+    const previous = before.files.get(file);
+    if (previous === undefined) {
+      // Past the limit, an unknown file may simply not have been seen before.
+      if (before.complete) changed.push(`${file} (created)`);
+    } else if (previous !== mark) {
+      changed.push(file);
     }
   }
-  for (const relPath of before.keys()) {
-    if (!after.has(relPath)) {
-      modified.push(`${relPath} (deleted)`);
+  if (after.complete) {
+    for (const file of before.files.keys()) {
+      if (!after.files.has(file)) changed.push(`${file} (deleted)`);
     }
   }
-  return modified.sort();
+  return changed.sort();
 }
 
-interface ActiveProcessEntry {
+interface ActiveRun {
   executionId: string;
   workspaceId: string;
-  agentId: string | null;
-  taskId: string | null;
-  child: ChildProcess;
-  timeoutHandle: NodeJS.Timeout;
-  cancelled: boolean;
-  timedOut: boolean;
+  /** Null while the run is being prepared. */
+  child: ChildProcess | null;
+  stopReason: 'cancelled' | 'timed_out' | null;
+  finished: Promise<void>;
+  markFinished: () => void;
 }
 
-const activeProcesses = new Map<string, ActiveProcessEntry>();
+const activeRuns = new Map<string, ActiveRun>();
 const RUNNER_ID = 'runner_local_windows';
 const RUNNER_STARTED_AT = new Date().toISOString();
+const MAX_RUN_EVENTS = 5000;
+const MAX_LOG_CHARS = 50_000;
+const ACTIVE_STATUSES = ['queued', 'starting', 'running'];
 
 export class LocalAgentRunner {
   private readonly providerRegistry: ProviderRegistryService;
@@ -340,9 +333,9 @@ export class LocalAgentRunner {
     this.ensureRunnerRegistered();
   }
 
-  public ensureRunnerRegistered(): void {
+  private ensureRunnerRegistered(): void {
     const nowIso = new Date().toISOString();
-    const activeCount = activeProcesses.size;
+    const activeCount = activeRuns.size;
     const status = activeCount > 0 ? 'busy' : 'online';
 
     this.db.run(
@@ -362,11 +355,11 @@ export class LocalAgentRunner {
         last_heartbeat_at = excluded.last_heartbeat_at,
         updated_at = excluded.updated_at`,
       RUNNER_ID,
-      'DevRelay Local Windows Runner',
+      'This computer',
       os.hostname(),
       process.platform,
       process.arch,
-      '2.0.0',
+      APP_VERSION,
       status,
       process.pid,
       activeCount,
@@ -377,40 +370,33 @@ export class LocalAgentRunner {
     );
   }
 
-  /**
-   * Called on server startup to recover any executions that were left in
-   * queued/starting/running state if the previous server process terminated unexpectedly.
-   */
+  /** On startup, closes runs that a crash or forced exit left marked as active. */
   public recoverOrphanedExecutions(): number {
-    const nowIso = new Date().toISOString();
-    const stale = this.db.all<ExecutionRow>(
-      `SELECT * FROM executions WHERE status IN ('queued', 'starting', 'running')`
-    );
-    let recovered = 0;
-    for (const exec of stale) {
-      if (!activeProcesses.has(exec.id)) {
-        this.db.run(
-          `UPDATE executions
-           SET status = 'interrupted',
-               error_message = 'Execution was interrupted when the runner process restarted.',
-               completed_at = ?,
-               updated_at = ?
-           WHERE id = ?`,
-          nowIso,
-          nowIso,
-          exec.id
-        );
-        if (exec.agent_id) {
-          this.db.run(
-            `UPDATE agents SET status = 'Offline', updated_at = ? WHERE id = ?`,
-            nowIso,
-            exec.agent_id
-          );
-        }
-        recovered++;
-      }
+    const stale = this.db
+      .all<ExecutionRow>(`SELECT * FROM executions WHERE status IN ('queued', 'starting', 'running')`)
+      .filter((row) => !activeRuns.has(row.id));
+    for (const row of stale) {
+      const nowIso = new Date().toISOString();
+      this.db.run(
+        `UPDATE executions SET status = 'interrupted', error_message = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
+        'DevRelay stopped while this run was in progress.',
+        nowIso,
+        nowIso,
+        row.id
+      );
+      this.removeRunKeys(row.id);
+      this.settleTask(row, 'interrupted');
+      this.activityService.recordEvent({
+        workspaceId: row.workspace_id,
+        projectId: row.project_id,
+        taskId: row.task_id,
+        agentId: row.agent_id,
+        eventType: 'execution.interrupted',
+        title: 'A run was interrupted because DevRelay stopped',
+        metadata: { executionId: row.id },
+      });
     }
-    return recovered;
+    return stale.length;
   }
 
   public getRunnerStatus(): RunnerStatusDTO {
@@ -442,15 +428,14 @@ export class LocalAgentRunner {
       id: row.id,
       name: row.name,
       host: row.host,
-      hostname: row.host,
       platform: row.platform,
       arch: row.arch,
       version: row.version,
-      status: activeProcesses.size > 0 ? 'busy' : row.status,
+      status: activeRuns.size > 0 ? 'busy' : row.status,
       pid: process.pid,
-      activeExecutionsCount: activeProcesses.size,
-      maxConcurrentExecutions: 4,
-      activeExecutionIds: Array.from(activeProcesses.keys()),
+      activeExecutionsCount: activeRuns.size,
+      maxConcurrentExecutions: MAX_CONCURRENT_EXECUTIONS,
+      activeExecutionIds: Array.from(activeRuns.keys()),
       shutdownPolicy: row.shutdown_policy,
       capabilities: caps,
       lastHeartbeatAt: row.last_heartbeat_at,
@@ -458,7 +443,7 @@ export class LocalAgentRunner {
     };
   }
 
-  public updateShutdownPolicy(policy: 'prompt' | 'cancel_running' | 'wait_for_completion'): RunnerStatusDTO {
+  public updateShutdownPolicy(policy: RunnerPolicy): RunnerStatusDTO {
     const nowIso = new Date().toISOString();
     this.db.run(
       `UPDATE runners SET shutdown_policy = ?, updated_at = ? WHERE id = ?`,
@@ -471,7 +456,14 @@ export class LocalAgentRunner {
 
   public listExecutions(
     workspaceId: string,
-    filters?: { projectId?: string; taskId?: string; agentId?: string; status?: string; limit?: number }
+    filters?: {
+      projectId?: string;
+      taskId?: string;
+      agentId?: string;
+      status?: string;
+      activeOnly?: boolean;
+      limit?: number;
+    }
   ): ExecutionDTO[] {
     let sql = `
       SELECT e.*,
@@ -503,8 +495,10 @@ export class LocalAgentRunner {
       params.push(filters.status);
     }
 
-    sql += ` ORDER BY e.created_at DESC LIMIT ?`;
-    params.push(filters?.limit ?? 50);
+    if (filters?.activeOnly) sql += ` AND e.status IN ('queued', 'starting', 'running')`;
+
+    sql += ` ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?`;
+    params.push(clampLimit(filters?.limit, 50, 200));
 
     return this.db.all<ExecutionRow>(sql, ...params).map(mapExecutionRow);
   }
@@ -585,7 +579,6 @@ export class LocalAgentRunner {
       source,
       eventType: input.eventType,
       line: cleanLine,
-      content: cleanLine,
       structured: input.structured ?? null,
       createdAt: nowIso,
     };
@@ -598,7 +591,7 @@ export class LocalAgentRunner {
         executionId: input.executionId,
         event: dto,
       },
-    });
+    }, { transient: true });
 
     return dto;
   }
@@ -636,7 +629,11 @@ export class LocalAgentRunner {
     );
 
     const recentMessages = this.coordRepo
-      .listMessages(options.workspaceId, { projectId: options.projectId, limit: 8 })
+      .listMessages(
+        options.workspaceId,
+        options.agentId ? { agentId: options.agentId } : {},
+        { projectId: options.projectId, limit: 5 }
+      )
       .map(mapMessageRow);
 
     const handoffs = options.taskId
@@ -707,7 +704,6 @@ export class LocalAgentRunner {
     if (recentMessages.length > 0) {
       sections.push(
         `\n## Recent Agent & Developer Coordination Messages\n${recentMessages
-          .slice(0, 5)
           .map(
             (m) =>
               `- [${m.messageType.toUpperCase()}] ${m.senderAgentName || m.senderUserName || 'System'}: ${m.content}`
@@ -740,603 +736,458 @@ export class LocalAgentRunner {
       permissions: ExecutionPermissions;
     }
   ): Promise<ExecutionDTO> {
-    const project = this.projectRepo.findById(workspaceId, input.projectId);
-    if (!project) {
-      throw new AppError(404, 'NOT_FOUND', 'Project not found in workspace.');
-    }
+    const executable = await this.providerRegistry.requireExecutable(input.providerId);
 
-    // Resolve and validate working directory (including symlink canonicalization & system directory protection)
-    const rawDir = input.workingDirectory || project.workspace_path || process.cwd();
-    const canonicalDir = validateWorkspaceDirectory(rawDir);
-
-    if (activeProcesses.size >= MAX_CONCURRENT_EXECUTIONS) {
-      throw new AppError(
-        429,
-        'TOO_MANY_EXECUTIONS',
-        `Maximum concurrent executions (${MAX_CONCURRENT_EXECUTIONS}) reached. Wait for an active execution to complete or cancel one.`
-      );
-    }
-
-    // Save workspace_path on the project if it wasn't set yet
-    if (!project.workspace_path) {
-      this.projectRepo.updateProject(workspaceId, project.id, {
-        workspacePath: canonicalDir,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-
-    // Prevent duplicate concurrent executions on the same task or same agent instance
-    if (input.taskId) {
-      const runningForTask = this.db.get<{ id: string }>(
-        `SELECT id FROM executions WHERE workspace_id = ? AND task_id = ? AND status IN ('queued', 'starting', 'running')`,
-        workspaceId,
-        input.taskId
-      );
-      if (runningForTask) {
-        throw new AppError(
-          409,
-          'EXECUTION_ALREADY_RUNNING',
-          `An execution (${runningForTask.id}) is already running for this task.`
-        );
-      }
-    }
-
-    if (input.agentId) {
-      const runningForAgent = this.db.get<{ id: string }>(
-        `SELECT id FROM executions WHERE workspace_id = ? AND agent_id = ? AND status IN ('queued', 'starting', 'running')`,
-        workspaceId,
-        input.agentId
-      );
-      if (runningForAgent) {
-        throw new AppError(
-          409,
-          'AGENT_BUSY',
-          `This agent already has an active execution (${runningForAgent.id}) in progress.`
-        );
-      }
-    }
-
-    // Auto-claim relevant files if an agent and task are specified
-    const claimedFilesByAgent: string[] = [];
-    const deniedLockedFiles: Array<{ filePath: string; ownerAgentName: string }> = [];
-
-    if (input.agentId && input.taskId && input.permissions.autoClaimFiles !== false) {
-      const taskRow = this.taskRepo.findById(workspaceId, input.taskId);
-      if (taskRow) {
-        const taskDto = this.taskRepo.hydrateTaskDTO(taskRow);
-        for (const relFile of taskDto.relevantFiles) {
-          try {
-            const claimRes = this.fileClaimService.claimFile(
-              workspaceId,
-              input.agentId,
-              {
-                projectId: input.projectId,
-                path: relFile,
-                taskId: input.taskId,
-                reason: `Auto-claimed for execution of task "${taskDto.title}"`,
-                leaseSeconds: Math.max(input.permissions.timeoutSeconds || 300, 600),
-                actorUserId: userId,
-              }
-            );
-            claimedFilesByAgent.push(claimRes.claim.filePath);
-          } catch (err) {
-            if (
-              err instanceof AppError &&
-              (err.code === 'FILE_CLAIM_CONFLICT' || err.code === 'FILE_ALREADY_CLAIMED')
-            ) {
-              const details = (err.details || {}) as Record<string, unknown>;
-              const currentOwner = (details.currentOwner || details.currentClaim || {}) as Record<string, unknown>;
-              deniedLockedFiles.push({
-                filePath: relFile,
-                ownerAgentName: String(currentOwner.agentName || currentOwner.agentId || 'another agent'),
-              });
-            }
-          }
-        }
-      }
-    }
-
-    const promptContext = this.assembleTaskContextPrompt({
-      workspaceId,
-      projectId: input.projectId,
-      taskId: input.taskId,
-      agentId: input.agentId,
-      workingDirectory: canonicalDir,
-      customPrompt: input.customPrompt,
-      claimedFilesByAgent,
-      deniedLockedFiles,
-    });
-
-    let builtCmd;
-    try {
-      builtCmd = await this.providerRegistry.buildExecutionCommand({
-        providerId: input.providerId,
-        workingDirectory: canonicalDir,
-        prompt: promptContext,
-        permissions: input.permissions,
-      });
-    } catch (err) {
-      throw new AppError(
-        400,
-        'PROVIDER_LAUNCH_ERROR',
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-
-    const nowIso = new Date().toISOString();
+    // Nothing below awaits until the run is recorded, so two requests cannot both pass these checks.
+    const { project, task, folder } = this.checkCanStart(workspaceId, input);
+    const readOnly = isReadOnlyRun(input.permissions);
     const executionId = newId('exe');
-    const timeoutSeconds = input.permissions.timeoutSeconds || 300;
-
-    // Display command args with prompt truncated for readability in header
-    const displayArgs = builtCmd.args.map((a) =>
-      a === promptContext ? `<Task Context Prompt (${promptContext.length} chars)>` : a
-    );
+    const startedAt = Date.now();
+    const nowIso = new Date(startedAt).toISOString();
+    const taskStatusBefore = task?.status ?? null;
 
     this.db.run(
       `INSERT INTO executions (
         id, workspace_id, project_id, task_id, agent_id, provider_id, runner_id,
         status, command, args_json, working_directory, permissions_json,
-        pid, exit_code, error_message, prompt_context, result_summary,
-        files_modified_json, stdout_log, stderr_log, started_at, completed_at,
-        duration_ms, timeout_seconds, created_by_user_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, NULL, NULL, NULL, ?, '', '[]', '', '', ?, NULL, NULL, ?, ?, ?, ?)`,
+        started_at, timeout_seconds, created_by_user_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, '[]', ?, ?, ?, ?, ?, ?, ?)`,
       executionId,
       workspaceId,
-      input.projectId,
-      input.taskId ?? null,
+      project.id,
+      task?.id ?? null,
       input.agentId ?? null,
       input.providerId,
       RUNNER_ID,
-      builtCmd.executablePath,
-      JSON.stringify(displayArgs),
-      canonicalDir,
+      executable,
+      folder,
       JSON.stringify(input.permissions),
-      promptContext,
       nowIso,
-      timeoutSeconds,
+      input.permissions.timeoutSeconds,
       userId,
       nowIso,
       nowIso
     );
-
-    // Update agent & task statuses to reflect real active execution
-    if (input.agentId) {
-      this.agentRepo.updateAgent(workspaceId, input.agentId, {
-        status: 'Working',
-        currentTaskId: input.taskId ?? null,
-        lastHeartbeatAt: nowIso,
-        updatedAt: nowIso,
-      });
-    }
-
-    if (input.taskId) {
-      const taskRow = this.taskRepo.findById(workspaceId, input.taskId);
-      if (taskRow && ['Backlog', 'Ready', 'Claimed', 'Blocked'].includes(taskRow.status)) {
-        this.taskRepo.updateTask(workspaceId, input.taskId, {
-          status: 'In Progress',
-          assignedAgentId: input.agentId ?? taskRow.assigned_agent_id,
-          updatedAt: nowIso,
-        });
-      }
-    }
-
-    // Take pre-execution workspace file snapshot
-    const beforeSnapshot = snapshotDirectoryFiles(canonicalDir);
-    const startMs = Date.now();
-    let seq = 1;
-
-    this.appendExecutionEvent({
-      executionId,
-      workspaceId,
-      seq: seq++,
-      stream: 'system',
-      eventType: 'execution.starting',
-      line: `Launching ${input.providerId} (${builtCmd.executablePath}) in ${canonicalDir}`,
-      structured: {
-        providerId: input.providerId,
-        executablePath: builtCmd.executablePath,
-        workingDirectory: canonicalDir,
-        permissions: input.permissions,
-      },
+    let markFinished = (): void => undefined;
+    const finished = new Promise<void>((resolve) => {
+      markFinished = resolve;
     });
+    const run: ActiveRun = { executionId, workspaceId, child: null, stopReason: null, finished, markFinished };
+    activeRuns.set(executionId, run);
 
-    for (const claimed of claimedFilesByAgent) {
-      this.appendExecutionEvent({
-        executionId,
-        workspaceId,
-        seq: seq++,
-        stream: 'coordination',
-        eventType: 'coordination.file_claimed',
-        line: `[DevRelay Lock Granted] Exclusive file claim acquired on ${claimed}`,
-      });
-    }
-
-    for (const denied of deniedLockedFiles) {
-      this.appendExecutionEvent({
-        executionId,
-        workspaceId,
-        seq: seq++,
-        stream: 'coordination',
-        eventType: 'coordination.file_conflict',
-        line: `[DevRelay Lock Conflict] Claim denied on ${denied.filePath} (locked by ${denied.ownerAgentName}). Agent instructed not to modify this file.`,
-      });
-    }
-
-    let child: ChildProcess;
-    try {
-      child = spawn(builtCmd.executablePath, builtCmd.args, {
-        cwd: canonicalDir,
-        env: buildSanitizedChildEnv(),
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.db.run(
-        `UPDATE executions SET status = 'failed', error_message = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
-        errMsg,
-        nowIso,
-        nowIso,
-        executionId
-      );
-      throw new AppError(500, 'SPAWN_FAILED', `Failed to launch CLI process: ${errMsg}`);
-    }
-
-    const pid = child.pid ?? null;
-    this.db.run(
-      `UPDATE executions SET status = 'running', pid = ?, updated_at = ? WHERE id = ?`,
-      pid,
-      nowIso,
-      executionId
-    );
-
-    const timeoutHandle = setTimeout(() => {
-      const active = activeProcesses.get(executionId);
-      if (active) {
-        active.timedOut = true;
+    let seq = 1;
+    const log = (
+      stream: ExecutionEventRow['stream'],
+      eventType: string,
+      line: string,
+      structured?: Record<string, unknown> | null
+    ): void => {
+      if (seq > MAX_RUN_EVENTS && (stream === 'stdout' || stream === 'stderr' || stream === 'structured')) return;
+      this.appendExecutionEvent({ executionId, workspaceId, seq: seq++, stream, eventType, line, structured });
+      if (seq === MAX_RUN_EVENTS) {
         this.appendExecutionEvent({
           executionId,
           workspaceId,
           seq: seq++,
           stream: 'system',
-          eventType: 'execution.timeout',
-          line: `Execution exceeded timeout of ${timeoutSeconds}s. Terminating process tree (PID ${pid ?? 'unknown'})...`,
+          eventType: 'execution.output_truncated',
+          line: `Only the first ${MAX_RUN_EVENTS} lines of output are kept.`,
         });
-        this.killProcessTree(child);
       }
-    }, timeoutSeconds * 1000);
-
-    const activeEntry: ActiveProcessEntry = {
-      executionId,
-      workspaceId,
-      agentId: input.agentId ?? null,
-      taskId: input.taskId ?? null,
-      child,
-      timeoutHandle,
-      cancelled: false,
-      timedOut: false,
-    };
-    activeProcesses.set(executionId, activeEntry);
-    this.ensureRunnerRegistered();
-
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
-    let fullStdout = '';
-    let fullStderr = '';
-    let finalResultSummary = '';
-    let lastErrorLine = '';
-
-    const handleLine = (stream: 'stdout' | 'stderr', rawLine: string) => {
-      if (!rawLine.trim()) return;
-      const parsed = this.providerRegistry.parseOutputLine(input.providerId, stream, rawLine);
-      if (!parsed.displayLine) return;
-
-      if (parsed.finalResultSummary) {
-        finalResultSummary = parsed.finalResultSummary;
-      }
-      if (parsed.isError) {
-        lastErrorLine = parsed.displayLine;
-      }
-
-      if (stream === 'stdout') {
-        fullStdout += `${parsed.displayLine}\n`;
-      } else {
-        fullStderr += `${parsed.displayLine}\n`;
-      }
-
-      this.appendExecutionEvent({
-        executionId,
-        workspaceId,
-        seq: seq++,
-        stream: parsed.structured ? 'structured' : stream,
-        eventType: parsed.eventType,
-        line: parsed.displayLine,
-        structured: parsed.structured,
-      });
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8');
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? '';
-      for (const line of lines) {
-        handleLine('stdout', line);
-      }
-    });
+    let before: FolderSnapshot | null = null;
+    let settled = false;
+    const output = { stdout: '', stderr: '', reply: '', lastError: '' };
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuffer += chunk.toString('utf8');
-      const lines = stderrBuffer.split(/\r?\n/);
-      stderrBuffer = lines.pop() ?? '';
-      for (const line of lines) {
-        handleLine('stderr', line);
-      }
-    });
+    const finish = async (exitCode: number | null, launchError?: string): Promise<void> => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const filesModified = before && !readOnly ? diffSnapshots(before, await snapshotFolder(folder)) : [];
+        const status: ExecutionStatus = run.stopReason ?? (launchError || exitCode !== 0 ? 'failed' : 'completed');
+        const errorMessage =
+          status === 'completed'
+            ? null
+            : status === 'cancelled'
+              ? 'Stopped before it finished.'
+              : status === 'timed_out'
+                ? `Stopped after the time limit of ${input.permissions.timeoutSeconds} seconds.`
+                : launchError || output.lastError || lastLine(output.stderr) || `The CLI exited with code ${exitCode}.`;
+        const summary =
+          output.reply || (status === 'completed' ? lastLine(output.stdout) || 'Finished without a summary.' : errorMessage!);
 
-    child.on('error', (err) => {
-      lastErrorLine = redactSensitiveText(err.message);
-      this.appendExecutionEvent({
-        executionId,
-        workspaceId,
-        seq: seq++,
-        stream: 'stderr',
-        eventType: 'process.error',
-        line: `Process error: ${lastErrorLine}`,
-      });
-    });
-
-    child.on('close', (code) => {
-      if (stdoutBuffer.trim()) handleLine('stdout', stdoutBuffer);
-      if (stderrBuffer.trim()) handleLine('stderr', stderrBuffer);
-
-      clearTimeout(timeoutHandle);
-      activeProcesses.delete(executionId);
-      this.ensureRunnerRegistered();
-
-      const completedIso = new Date().toISOString();
-      const durationMs = Date.now() - startMs;
-
-      // Compute actual workspace file modifications
-      const afterSnapshot = snapshotDirectoryFiles(canonicalDir);
-      const filesModified = diffSnapshots(beforeSnapshot, afterSnapshot);
-
-      let finalStatus: ExecutionStatus = 'completed';
-      let errorMessage: string | null = null;
-
-      if (activeEntry.cancelled) {
-        finalStatus = 'cancelled';
-        errorMessage = 'Execution cancelled by user.';
-      } else if (activeEntry.timedOut) {
-        finalStatus = 'timed_out';
-        errorMessage = `Execution timed out after ${timeoutSeconds} seconds.`;
-      } else if (code !== 0) {
-        finalStatus = 'failed';
-        errorMessage =
-          lastErrorLine ||
-          fullStderr.trim().split(/\r?\n/).pop() ||
-          `CLI process exited with non-zero code ${code}.`;
-      }
-
-      if (!finalResultSummary) {
-        finalResultSummary =
-          finalStatus === 'completed'
-            ? fullStdout.trim().split(/\r?\n/).slice(-3).join(' ') || 'Execution completed successfully.'
-            : errorMessage || 'Execution did not complete.';
-      }
-
-      if (filesModified.length > 0) {
-        this.appendExecutionEvent({
-          executionId,
-          workspaceId,
-          seq: seq++,
-          stream: 'coordination',
-          eventType: 'workspace.files_modified',
-          line: `Verified ${filesModified.length} modified file(s) in workspace: ${filesModified.join(', ')}`,
-          structured: { filesModified },
-        });
-      }
-
-      this.appendExecutionEvent({
-        executionId,
-        workspaceId,
-        seq: seq++,
-        stream: 'system',
-        eventType: `execution.${finalStatus}`,
-        line: `Process exited with code ${code ?? 'null'} (${durationMs}ms) — Status: ${finalStatus.toUpperCase()}`,
-        structured: {
-          exitCode: code,
-          durationMs,
-          status: finalStatus,
-          filesModifiedCount: filesModified.length,
-        },
-      });
-
-      this.db.run(
-        `UPDATE executions
-         SET status = ?,
-             exit_code = ?,
-             error_message = ?,
-             result_summary = ?,
-             files_modified_json = ?,
-             stdout_log = ?,
-             stderr_log = ?,
-             completed_at = ?,
-             duration_ms = ?,
-             updated_at = ?
-         WHERE id = ?`,
-        finalStatus,
-        code,
-        errorMessage,
-        redactSensitiveText(finalResultSummary).slice(0, 4000),
-        JSON.stringify(filesModified),
-        redactSensitiveText(fullStdout).slice(-50000),
-        redactSensitiveText(fullStderr).slice(-50000),
-        completedIso,
-        durationMs,
-        completedIso,
-        executionId
-      );
-
-      // Update agent status and release auto-claimed locks on completion
-      if (input.agentId) {
-        this.agentRepo.updateAgent(workspaceId, input.agentId, {
-          status: finalStatus === 'failed' ? 'Idle' : 'Online',
-          currentTaskId: null,
-          lastHeartbeatAt: completedIso,
-          updatedAt: completedIso,
-        });
-
-        // Release active file claims held by this agent for this task if execution completed
-        if (finalStatus === 'completed' && input.taskId) {
-          const agentClaims = this.fileClaimRepo.listByWorkspace(workspaceId, {
-            agentId: input.agentId,
-            status: 'active',
-          });
-          for (const claim of agentClaims) {
-            if (claim.task_id === input.taskId) {
-              try {
-                this.fileClaimService.releaseClaim(workspaceId, claim.id, {
-                  userId,
-                  agentId: input.agentId,
-                });
-              } catch {
-                // ignore release errors
-              }
-            }
-          }
+        if (filesModified.length > 0) {
+          log('coordination', 'workspace.files_modified', `Changed ${filesModified.length} file(s): ${filesModified.join(', ')}`);
         }
-      }
+        const durationMs = Date.now() - startedAt;
+        log('system', `execution.${status}`, errorMessage ?? `Finished in ${(durationMs / 1000).toFixed(1)} seconds.`);
 
-      // Update task status and post execution report comment
-      if (input.taskId) {
-        const taskRow = this.taskRepo.findById(workspaceId, input.taskId);
-        if (taskRow) {
-          if (finalStatus === 'completed' && taskRow.status !== 'Completed') {
-            this.taskRepo.updateTask(workspaceId, input.taskId, {
-              status: 'Completed',
-              updatedAt: completedIso,
-            });
-          }
-          const filesNote =
-            filesModified.length > 0
-              ? `\nModified files verified on disk: ${filesModified.join(', ')}`
-              : '\nNo workspace files were modified during this run.';
-          try {
-            this.taskService.addComment(
-              workspaceId,
-              input.taskId,
-              { userId: input.agentId ? undefined : userId, agentId: input.agentId ?? undefined },
-              `[Execution ${finalStatus.toUpperCase()} | ${input.providerId} | Exit ${code ?? 'N/A'} | ${(durationMs / 1000).toFixed(1)}s]\n${finalResultSummary.slice(0, 800)}${filesNote}`
-            );
-          } catch {
-            // ignore comment error
-          }
-        }
-      }
-
-      this.activityService.recordEvent({
-        workspaceId,
-        projectId: input.projectId,
-        taskId: input.taskId ?? null,
-        agentId: input.agentId ?? null,
-        userId,
-        eventType: `execution.${finalStatus}`,
-        title: `Execution ${finalStatus} (${input.providerId})`,
-        description: `${finalResultSummary.slice(0, 180)}${filesModified.length > 0 ? ` • ${filesModified.length} file(s) modified` : ''}`,
-        metadata: {
-          executionId,
-          providerId: input.providerId,
-          exitCode: code,
-          durationMs,
-          filesModified,
-        },
-      });
-    });
-
-    this.activityService.recordEvent({
-      workspaceId,
-      projectId: input.projectId,
-      taskId: input.taskId ?? null,
-      agentId: input.agentId ?? null,
-      userId,
-      eventType: 'execution.started',
-      title: `Started ${input.providerId} execution${input.taskId ? ` for task` : ''}`,
-      description: `Workspace: ${canonicalDir} | PID: ${pid ?? 'spawning'}`,
-      metadata: {
-        executionId,
-        providerId: input.providerId,
-        workingDirectory: canonicalDir,
-        pid,
-      },
-    });
-
-    return this.getExecutionWithEvents(workspaceId, executionId).execution;
-  }
-
-  public cancelExecution(workspaceId: string, executionId: string, userId: string): ExecutionDTO {
-    const active = activeProcesses.get(executionId);
-    if (active) {
-      active.cancelled = true;
-      this.killProcessTree(active.child);
-    } else {
-      const existing = this.db.get<ExecutionRow>(
-        `SELECT * FROM executions WHERE workspace_id = ? AND id = ?`,
-        workspaceId,
-        executionId
-      );
-      if (!existing) {
-        throw new AppError(404, 'NOT_FOUND', 'Execution not found.');
-      }
-      if (['queued', 'starting', 'running'].includes(existing.status)) {
-        const nowIso = new Date().toISOString();
+        const completedIso = new Date().toISOString();
         this.db.run(
-          `UPDATE executions
-           SET status = 'cancelled',
-               error_message = 'Execution cancelled by user.',
-               completed_at = ?,
-               updated_at = ?
+          `UPDATE executions SET status = ?, exit_code = ?, error_message = ?, result_summary = ?,
+             files_modified_json = ?, stdout_log = ?, stderr_log = ?, completed_at = ?, duration_ms = ?, updated_at = ?
            WHERE id = ?`,
-          nowIso,
-          nowIso,
+          status,
+          exitCode,
+          errorMessage && redactSensitiveText(errorMessage),
+          redactSensitiveText(summary).slice(0, 4000),
+          JSON.stringify(filesModified),
+          redactSensitiveText(output.stdout),
+          redactSensitiveText(output.stderr),
+          completedIso,
+          durationMs,
+          completedIso,
           executionId
         );
+        activeRuns.delete(executionId);
+        this.ensureRunnerRegistered();
+        this.removeRunKeys(executionId);
+        const row = this.db.get<ExecutionRow>('SELECT * FROM executions WHERE id = ?', executionId);
+        if (row) this.settleTask(row, status, readOnly ? taskStatusBefore : null);
+        if (task) {
+          const files = filesModified.length > 0 ? `\nChanged files: ${filesModified.slice(0, 50).join(', ')}` : '';
+          this.taskService.addComment(
+            workspaceId,
+            task.id,
+            input.agentId ? { agentId: input.agentId } : { userId },
+            `Run ${RUN_OUTCOME[status] ?? status}. ${redactSensitiveText(summary).slice(0, 1500)}${files}`
+          );
+        }
+        this.activityService.recordEvent({
+          workspaceId,
+          projectId: project.id,
+          taskId: task?.id ?? null,
+          agentId: input.agentId ?? null,
+          userId,
+          eventType: `execution.${status}`,
+          title: `Run ${RUN_OUTCOME[status] ?? status}${task ? `: ${task.title}` : ''}`,
+          description: redactSensitiveText(summary).slice(0, 180),
+          metadata: { executionId, providerId: input.providerId, exitCode, durationMs, filesModified },
+        });
+      } catch (err) {
+        logger.error('Could not record the end of a run', {
+          executionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        activeRuns.delete(executionId);
+        run.markFinished();
       }
-    }
+    };
 
-    this.activityService.recordEvent({
-      workspaceId,
-      userId,
-      eventType: 'execution.cancelled',
-      title: `Cancelled execution ${executionId}`,
-    });
+    const timer = setTimeout(() => {
+      if (!run.stopReason) this.stopRun(run, 'timed_out');
+    }, input.permissions.timeoutSeconds * 1000);
+
+    try {
+      if (task) {
+        if (input.agentId) {
+          this.taskService.claimTask(workspaceId, task.id, input.agentId, {
+            startImmediately: true,
+            actorUserId: userId,
+          });
+        } else {
+          this.taskService.updateTask(workspaceId, task.id, { userId }, { status: 'In Progress' });
+        }
+      }
+      if (input.agentId) {
+        this.agentRepo.updateAgent(workspaceId, input.agentId, {
+          status: 'Working',
+          currentTaskId: task?.id ?? null,
+          updatedAt: nowIso,
+        });
+      }
+      if (!project.workspace_path) {
+        this.projectRepo.updateProject(workspaceId, project.id, { workspacePath: folder, updatedAt: nowIso });
+      }
+
+      const claimed: string[] = [];
+      const denied: Array<{ filePath: string; ownerAgentName: string }> = [];
+      if (input.agentId && task && !readOnly && input.permissions.autoClaimFiles) {
+        for (const file of this.taskRepo.hydrateTaskDTO(task).relevantFiles) {
+          try {
+            const { claim } = this.fileClaimService.claimFile(workspaceId, input.agentId, {
+              projectId: project.id,
+              path: file,
+              taskId: task.id,
+              reason: `Run for "${task.title}"`,
+              leaseSeconds: input.permissions.timeoutSeconds + 120,
+              actorUserId: userId,
+            });
+            claimed.push(claim.filePath);
+            log('coordination', 'coordination.file_claimed', `Claimed ${claim.filePath}`);
+          } catch (err) {
+            if (!(err instanceof AppError)) throw err;
+            if (err.code === 'FILE_CLAIM_CONFLICT') {
+              const owner = (err.details?.currentOwner ?? {}) as { agentName?: string };
+              denied.push({ filePath: file, ownerAgentName: owner.agentName || 'another agent' });
+            }
+            log('coordination', 'coordination.file_conflict', `Could not claim ${file}: ${err.message}`);
+          }
+        }
+      }
+
+      const prompt = this.assembleTaskContextPrompt({
+        workspaceId,
+        projectId: project.id,
+        taskId: task?.id,
+        agentId: input.agentId,
+        workingDirectory: folder,
+        customPrompt: input.customPrompt,
+        claimedFilesByAgent: claimed,
+        deniedLockedFiles: denied,
+      });
+      const built = this.providerRegistry.buildExecutionCommand({
+        providerId: input.providerId,
+        executable,
+        workingDirectory: folder,
+        prompt,
+        permissions: input.permissions,
+      });
+      this.db.run(
+        'UPDATE executions SET prompt_context = ?, args_json = ? WHERE id = ?',
+        redactSensitiveText(prompt),
+        JSON.stringify(built.args.map((arg) => (arg === prompt ? `<task text, ${prompt.length} characters>` : arg))),
+        executionId
+      );
+
+      if (!readOnly) {
+        before = await snapshotFolder(folder);
+        if (!before.complete) {
+          log('system', 'execution.snapshot_limited', `This folder has more than ${MAX_SNAPSHOT_FILES} files, so the list of changed files may be incomplete.`);
+        }
+      }
+      if (run.stopReason) {
+        await finish(null);
+        return this.getExecutionWithEvents(workspaceId, executionId).execution;
+      }
+
+      const env = input.agentId
+        ? buildChildEnv({
+            DEVRELAY_API_URL: getLocalBaseUrl(),
+            DEVRELAY_AGENT_API_KEY: this.createRunKey(
+              workspaceId,
+              input.agentId,
+              executionId,
+              userId,
+              input.permissions.timeoutSeconds
+            ),
+          })
+        : buildChildEnv();
+      const child = spawn(built.command, built.args, {
+        cwd: folder,
+        env,
+        shell: false,
+        windowsHide: true,
+        stdio: [built.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      });
+      run.child = child;
+      child.on('error', (err) => void finish(null, `The CLI could not be started: ${err.message}`));
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(built.stdin);
+
+      const handleLine = (stream: 'stdout' | 'stderr', raw: string): void => {
+        const parsed = this.providerRegistry.parseOutputLine(input.providerId, stream, raw);
+        if (parsed.finalResultSummary) output.reply = parsed.finalResultSummary;
+        if (!parsed.displayLine) return;
+        if (parsed.isError) output.lastError = parsed.displayLine;
+        output[stream] = `${output[stream]}${parsed.displayLine}\n`.slice(-MAX_LOG_CHARS);
+        log(parsed.structured ? 'structured' : stream, parsed.eventType, parsed.displayLine, parsed.structured);
+      };
+      for (const stream of ['stdout', 'stderr'] as const) {
+        const source = child[stream];
+        if (!source) continue;
+        // readline joins split lines, and the encoding keeps split characters intact.
+        readline.createInterface({ input: source.setEncoding('utf8') }).on('line', (line) => handleLine(stream, line));
+      }
+      // Lines still queued in readline are delivered before this runs.
+      child.on('close', (code) => setImmediate(() => void finish(code)));
+
+      this.db.run(
+        `UPDATE executions SET status = 'running', pid = ?, updated_at = ? WHERE id = ?`,
+        child.pid ?? null,
+        new Date().toISOString(),
+        executionId
+      );
+      this.ensureRunnerRegistered();
+      log('system', 'execution.starting', `Started in ${folder}`);
+      this.activityService.recordEvent({
+        workspaceId,
+        projectId: project.id,
+        taskId: task?.id ?? null,
+        agentId: input.agentId ?? null,
+        userId,
+        eventType: 'execution.started',
+        title: `Run started${task ? `: ${task.title}` : ''}`,
+        description: folder,
+        metadata: { executionId, providerId: input.providerId },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await finish(null, message);
+      throw err instanceof AppError
+        ? err
+        : new AppError(500, 'SPAWN_FAILED', `The CLI could not be started: ${redactSensitiveText(message)}`);
+    }
 
     return this.getExecutionWithEvents(workspaceId, executionId).execution;
   }
 
-  public shutdownAllExecutions(): number {
-    let count = 0;
-    for (const active of activeProcesses.values()) {
-      active.cancelled = true;
-      this.killProcessTree(active.child);
-      count++;
+  private checkCanStart(
+    workspaceId: string,
+    input: { projectId: string; taskId?: string | null; agentId?: string | null; workingDirectory?: string | null }
+  ) {
+    const project = this.projectRepo.findById(workspaceId, input.projectId);
+    if (!project) throw new AppError(404, 'NOT_FOUND', 'Project not found in workspace.');
+    if (input.agentId && !this.agentRepo.findById(workspaceId, input.agentId)) {
+      throw new AppError(404, 'NOT_FOUND', 'Agent not found in workspace.');
     }
-    return count;
+    const task = input.taskId ? this.taskRepo.findById(workspaceId, input.taskId) : undefined;
+    if (input.taskId && (!task || task.project_id !== project.id)) {
+      throw new AppError(404, 'NOT_FOUND', 'Task not found in this project.');
+    }
+    const rawFolder = input.workingDirectory || project.workspace_path;
+    if (!rawFolder) {
+      throw new AppError(400, 'INVALID_WORKSPACE_PATH', 'Choose the folder this project lives in first.');
+    }
+    const folder = validateWorkspaceDirectory(rawFolder);
+
+    if (activeRuns.size >= MAX_CONCURRENT_EXECUTIONS) {
+      throw new AppError(
+        429,
+        'TOO_MANY_EXECUTIONS',
+        `${MAX_CONCURRENT_EXECUTIONS} runs are already in progress. Wait for one to finish or stop one.`
+      );
+    }
+    const busy = (column: 'task_id' | 'agent_id', id: string): boolean =>
+      Boolean(
+        this.db.get(
+          `SELECT id FROM executions WHERE workspace_id = ? AND ${column} = ? AND status IN ('queued', 'starting', 'running')`,
+          workspaceId,
+          id
+        )
+      );
+    if (task && busy('task_id', task.id)) {
+      throw new AppError(409, 'EXECUTION_ALREADY_RUNNING', 'A run is already in progress for this task.');
+    }
+    if (input.agentId && busy('agent_id', input.agentId)) {
+      throw new AppError(409, 'AGENT_BUSY', 'This agent is already running.');
+    }
+    return { project, task, folder };
   }
 
-  private killProcessTree(child: ChildProcess): void {
-    try {
-      if (process.platform === 'win32' && child.pid) {
-        spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-          shell: false,
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-      } else {
-        child.kill('SIGTERM');
+  /**
+   * After a run: frees the agent, releases its files, and moves the task on. A finished run goes to
+   * review, because only a person (or the agent itself) can say the work is complete. A run that did
+   * not finish leaves the task ready to be tried again.
+   */
+  private settleTask(row: ExecutionRow, status: ExecutionStatus, restore: TaskStatus | null = null): void {
+    if (row.task_id) {
+      if (row.agent_id) {
+        this.fileClaimService.releaseWhere(row.workspace_id, { taskId: row.task_id, agentId: row.agent_id });
       }
-    } catch {
-      // ignore kill error
+      const task = this.taskRepo.findById(row.workspace_id, row.task_id);
+      // Any other status means the agent already reported its own result.
+      if (task?.status === 'In Progress') {
+        const idle: TaskStatus = task.assigned_agent_id ? 'Claimed' : 'Ready';
+        const next: TaskStatus =
+          status === 'completed' && restore === null
+            ? 'In Review'
+            : restore === 'In Review' || restore === 'Blocked' || restore === 'In Progress'
+              ? restore
+              : idle;
+        this.taskService.updateTask(row.workspace_id, row.task_id, {}, { status: next });
+      }
+    }
+    if (row.agent_id) {
+      this.agentRepo.updateAgent(row.workspace_id, row.agent_id, {
+        status: 'Idle',
+        currentTaskId: null,
+        updatedAt: new Date().toISOString(),
+      });
     }
   }
+
+  /** A key that lets the started CLI talk to DevRelay as its agent, for the length of this run. */
+  private createRunKey(
+    workspaceId: string,
+    agentId: string,
+    executionId: string,
+    userId: string,
+    timeoutSeconds: number
+  ): string {
+    const key = generateAgentApiKey();
+    const now = Date.now();
+    this.agentRepo.createApiKey({
+      id: newId('key'),
+      workspace_id: workspaceId,
+      agent_id: agentId,
+      name: executionId,
+      key_prefix: key.keyPrefix,
+      key_hash: key.keyHash,
+      scopes: JSON.stringify([RUN_KEY_SCOPE]),
+      last_used_at: null,
+      expires_at: new Date(now + (timeoutSeconds + 60) * 1000).toISOString(),
+      revoked_at: null,
+      created_by: userId,
+      created_at: new Date(now).toISOString(),
+    });
+    return key.rawKey;
+  }
+
+  private removeRunKeys(executionId: string): void {
+    this.db.run('DELETE FROM agent_api_keys WHERE name = ? AND scopes = ?', executionId, JSON.stringify([RUN_KEY_SCOPE]));
+  }
+
+  private stopRun(run: ActiveRun, reason: 'cancelled' | 'timed_out'): void {
+    run.stopReason ??= reason;
+    if (run.child) killProcessTree(run.child);
+  }
+
+  /** Stops a run and waits for it to end. */
+  public async cancelExecution(workspaceId: string, executionId: string): Promise<ExecutionDTO> {
+    const { execution } = this.getExecutionWithEvents(workspaceId, executionId);
+    if (!ACTIVE_STATUSES.includes(execution.status)) {
+      throw new AppError(409, 'CONFLICT', 'This run has already ended.');
+    }
+    const run = activeRuns.get(executionId);
+    if (run) {
+      this.stopRun(run, 'cancelled');
+      await settleWithin(run.finished, 8000);
+    }
+    return this.getExecutionWithEvents(workspaceId, executionId).execution;
+  }
+
+  /** Stops every run, or those of one workspace, and waits for them to end. */
+  public async shutdownAllExecutions(workspaceId?: string): Promise<number> {
+    const runs = [...activeRuns.values()].filter((run) => !workspaceId || run.workspaceId === workspaceId);
+    for (const run of runs) this.stopRun(run, 'cancelled');
+    await settleWithin(Promise.all(runs.map((run) => run.finished)), 8000);
+    return runs.length;
+  }
+
+  public async waitForAllExecutions(): Promise<void> {
+    while (activeRuns.size > 0) {
+      await Promise.all([...activeRuns.values()].map((run) => run.finished));
+    }
+  }
+}
+
+const RUN_OUTCOME: Partial<Record<ExecutionStatus, string>> = {
+  completed: 'finished',
+  failed: 'failed',
+  cancelled: 'stopped',
+  timed_out: 'ran out of time',
+};
+
+function lastLine(text: string): string {
+  return text.trim().split(/\r?\n/).pop() ?? '';
+}
+
+async function settleWithin(work: Promise<unknown>, limitMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([work, new Promise((resolve) => (timer = setTimeout(resolve, limitMs)))]);
+  clearTimeout(timer);
 }

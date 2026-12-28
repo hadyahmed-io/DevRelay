@@ -33,6 +33,13 @@ export interface CreateNotificationInput {
   metadata?: Record<string, unknown>;
 }
 
+export type NotificationPreference =
+  | 'fileConflicts'
+  | 'handoffs'
+  | 'agentOffline'
+  | 'taskBlocked'
+  | 'mentions';
+
 export class ActivityService {
   private readonly coordRepo: CoordinationRepository;
 
@@ -104,5 +111,30 @@ export class ActivityService {
     });
 
     return dto;
+  }
+
+  /** Notifies the people in a workspace who left this kind of notification switched on. */
+  public notifyPeople(
+    preference: NotificationPreference,
+    input: Omit<CreateNotificationInput, 'recipientUserId' | 'recipientAgentId'>,
+    options: { exceptUserId?: string | null; onlyUserId?: string } = {}
+  ): void {
+    const members = this.db.all<{ id: string; notification_preferences: string }>(
+      `SELECT u.id, u.notification_preferences FROM users u
+       INNER JOIN workspace_members m ON m.user_id = u.id
+       WHERE m.workspace_id = ?`,
+      input.workspaceId
+    );
+    for (const member of members) {
+      if (member.id === options.exceptUserId) continue;
+      if (options.onlyUserId && member.id !== options.onlyUserId) continue;
+      let wanted = true;
+      try {
+        wanted = JSON.parse(member.notification_preferences)[preference] !== false;
+      } catch {
+        // Unreadable preferences count as the default: on.
+      }
+      if (wanted) this.notify({ ...input, recipientUserId: member.id });
+    }
   }
 }

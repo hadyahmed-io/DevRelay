@@ -97,9 +97,5 @@ workspaceRouter.post('/:workspaceId/executions/:executionId/cancel', Orchestrati
 
 // DevRelay MCP Server Management
 workspaceRouter.get('/:workspaceId/mcp', OrchestrationController.getMcpStatus);
-workspaceRouter.get('/:workspaceId/mcp/status', OrchestrationController.getMcpStatus);
-workspaceRouter.get('/:workspaceId/runner/mcp-info', OrchestrationController.getMcpStatus);
 workspaceRouter.post('/:workspaceId/mcp/call-tool', OrchestrationController.callMcpTool);
-workspaceRouter.post('/:workspaceId/runner/mcp-call', OrchestrationController.callMcpTool);
 workspaceRouter.post('/:workspaceId/mcp/register-provider', OrchestrationController.registerMcpWithProvider);
-workspaceRouter.post('/:workspaceId/runner/mcp-register', OrchestrationController.registerMcpWithProvider);
