@@ -2,6 +2,11 @@
 
 All notable changes to **DevRelay** are documented in this file.
 
+## [2.1.1] - 2026-12-28
+
+### Changed
+- Choosing a folder opens the current File Explorer window, dark when Windows is dark, instead of the old folder tree.
+
 ## [2.1.0] - 2026-12-28
 
 ### Changed

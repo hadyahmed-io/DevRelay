@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { NextFunction, Request, Response } from 'express';
 import { getDb } from '../db/database';
-import { ProviderRegistryService, runProcessCapture } from '../providers/provider-registry';
+import { ProviderRegistryService } from '../providers/provider-registry';
 import { LocalAgentRunner } from '../runner/local-runner';
 import { DEVRELAY_MCP_TOOLS, DevRelayMcpServer, JsonRpcRequest } from '../mcp/mcp-server';
 import { WorkspaceService } from '../services/workspace-service';
@@ -21,6 +21,8 @@ import {
   UpdateRunnerPolicySchema,
 } from '../validation/schemas';
 import { AppError } from '../utils/errors';
+import { chooseFolder } from '../utils/folder-dialog';
+import { logger } from '../utils/logger';
 import { isLoopbackAddress, validateWorkspaceDirectory } from '../utils/paths';
 
 export class OrchestrationController {
@@ -395,24 +397,10 @@ export class OrchestrationController {
       }
       const requested = typeof req.body?.initialDir === 'string' ? req.body.initialDir : '';
       const startDir = requested && fs.existsSync(requested) ? path.resolve(requested) : os.homedir();
-      // The path travels in an environment variable, so it can never be read as PowerShell code.
-      const script = [
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
-        'Add-Type -AssemblyName System.Windows.Forms;',
-        '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
-        "$dlg.Description = 'Choose the project folder';",
-        '$dlg.SelectedPath = $env:DEVRELAY_START_DIR;',
-        '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true;',
-        "if ($dlg.ShowDialog($top) -eq 'OK') { [Console]::Out.Write($dlg.SelectedPath) }",
-      ].join(' ');
-      const result = await runProcessCapture('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
-        timeoutMs: 300_000,
-        env: { ...process.env, DEVRELAY_START_DIR: startDir },
-      });
-      if (result.exitCode !== 0 && !result.timedOut) {
+      const selected = await chooseFolder(startDir).catch((err: unknown) => {
+        logger.error('The folder window could not be opened', { error: err instanceof Error ? err.message : String(err) });
         throw new AppError(500, 'INTERNAL_ERROR', 'The folder window could not be opened. Type the path instead.');
-      }
-      const selected = result.stdout.trim();
+      });
       res.status(200).json(selected ? { cancelled: false, path: selected } : { cancelled: true, path: null });
     } catch (err) {
       next(err);
