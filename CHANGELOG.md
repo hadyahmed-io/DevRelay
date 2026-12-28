@@ -2,7 +2,7 @@
 
 All notable changes to **DevRelay** are documented in this file.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-28
 
 ### Changed
 - New interface for every page, in light and dark, from phone width up. Each agent is drawn as a line, and Overview shows activity, runs and handoffs along it.
