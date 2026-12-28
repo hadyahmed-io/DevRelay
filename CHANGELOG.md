@@ -2,6 +2,14 @@
 
 All notable changes to **DevRelay** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Refused fields are explained in plain words, such as "Use at least 2 characters."
+
+### Security
+- Updated Zod to 4.6 for a published advisory. The same input is accepted and refused as before, and runs still start with the sandbox on by default.
+
 ## [2.1.1] - 2026-12-28
 
 ### Changed

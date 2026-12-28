@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import './messages';
 
 export const TaskStatusEnum = z.enum([
   'Backlog',
@@ -145,7 +146,7 @@ export const CreateAgentSchema = z.object({
   roleDescription: z.string().trim().max(500).optional().default(''),
   projectId: z.string().trim().optional().nullable(),
   capabilities: z.array(z.string().trim().min(1).max(50)).max(30).optional().default([]),
-  connectionInfo: z.record(z.unknown()).optional().default({}),
+  connectionInfo: z.record(z.string(), z.unknown()).optional().default({}),
 });
 
 export const UpdateAgentSchema = z.object({
@@ -172,13 +173,13 @@ export const AgentSelfRegisterSchema = z.object({
   projectId: z.string().trim().optional().nullable(),
   capabilities: z.array(z.string().trim().min(1).max(50)).max(30).optional().default([]),
   status: z.enum(['Online', 'Idle', 'Working', 'Blocked']).optional().default('Online'),
-  connectionInfo: z.record(z.unknown()).optional().default({}),
+  connectionInfo: z.record(z.string(), z.unknown()).optional().default({}),
 });
 
 export const AgentHeartbeatSchema = z.object({
   status: z.enum(['Online', 'Idle', 'Working', 'Blocked']).optional(),
   currentTaskId: z.string().trim().optional().nullable(),
-  connectionInfo: z.record(z.unknown()).optional(),
+  connectionInfo: z.record(z.string(), z.unknown()).optional(),
 });
 
 // Task Schemas
@@ -259,7 +260,7 @@ export const CreateMessageSchema = z.object({
   recipientUserId: z.string().trim().optional().nullable(),
   messageType: MessageTypeEnum.default('direct'),
   content: z.string().trim().min(1, 'Message content cannot be empty.').max(8000),
-  metadata: z.record(z.unknown()).optional().default({}),
+  metadata: z.record(z.string(), z.unknown()).optional().default({}),
 });
 
 // Handoff Schemas
@@ -314,7 +315,8 @@ export const StartExecutionSchema = z.object({
   providerId: ProviderIdEnum,
   workingDirectory: z.string().trim().max(1024).optional().nullable(),
   customPrompt: z.string().trim().max(20000).optional().default(''),
-  permissions: ExecutionPermissionsSchema.optional().default({}),
+  // prefault, not default: the empty object still goes through the schema, so the sandbox stays on.
+  permissions: ExecutionPermissionsSchema.prefault({}),
 });
 
 export const RegisterMcpProviderSchema = z.object({

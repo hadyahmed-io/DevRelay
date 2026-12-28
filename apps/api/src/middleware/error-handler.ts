@@ -15,7 +15,7 @@ export function errorHandler(
   }
 
   if (err instanceof ZodError) {
-    const fieldErrors = err.errors.map((issue) => ({
+    const fieldErrors = err.issues.map((issue) => ({
       path: issue.path.join('.'),
       message: issue.message,
     }));
