@@ -86,7 +86,7 @@ describe('DevRelay Desktop v2.0 — Providers, MCP Server & Real CLI Execution T
 
     const authRuntimeRes = await apiCall('GET', '/api/desktop/runtime', { token });
     expect(authRuntimeRes.status).toBe(200);
-    expect(authRuntimeRes.body.appVersion).toBe('2.1.1');
+    expect(authRuntimeRes.body.appVersion).toBe('2.1.2');
 
     const provRes = await apiCall('GET', `/api/workspaces/${wsId}/providers`, { token });
     expect(provRes.status).toBe(200);

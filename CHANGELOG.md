@@ -4,6 +4,8 @@ All notable changes to **DevRelay** are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-28
+
 ### Changed
 - Refused fields are explained in plain words, such as "Use at least 2 characters."
 
