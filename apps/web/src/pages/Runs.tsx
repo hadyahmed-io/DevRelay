@@ -94,13 +94,13 @@ export function RunPage() {
             <dt>Started</dt><dd>{fullTime(run.startedAt)}</dd>
             <dt>{active ? 'Running for' : 'Took'}</dt><dd className="num">{took(run, now)}</dd>
             <dt>Limit</dt><dd>{duration(run.permissions.timeoutSeconds * 1000)}</dd>
-            <dt>May</dt><dd>{['plan', 'read-only'].includes(run.permissions.mode) || !run.permissions.allowFileEdits ? 'Only read' : 'Change files'}, {run.permissions.sandbox ? 'in the sandbox' : 'without the sandbox'}</dd>
+            <dt>May</dt><dd>{['plan', 'read-only'].includes(run.permissions.mode) || !run.permissions.allowFileEdits ? 'Only read' : run.permissions.mode === 'auto' ? 'Change files and run commands' : 'Change files'}, {run.permissions.sandbox ? 'in the sandbox' : 'without the sandbox'}</dd>
             {run.exitCode !== null && <><dt>Exit code</dt><dd>{run.exitCode}</dd></>}
             <dt>Folder</dt><dd><code>{run.workingDirectory}</code></dd>
           </dl>
           <div className="section-body"><Button busy={busy} onClick={() => act(() => request('POST', '/desktop/open-explorer', { path: run.workingDirectory }))}>Open folder</Button></div></Section>
-          {!active && <Section title={`Changed files (${run.filesModified.length})`}>
-            {run.filesModified.length ? <ul className="paths section-body">{run.filesModified.map((file) => <li key={file}><code>{file}</code></li>)}</ul> : <p className="section-body muted">No files changed.</p>}
+          {!active && <Section title={`Changed in this folder (${run.filesModified.length})`}>
+            {run.filesModified.length ? <ul className="paths section-body">{run.filesModified.map((file) => <li key={file}><code>{file}</code></li>)}</ul> : <p className="section-body muted">No files changed in this folder. Changes made anywhere else are not listed.</p>}
           </Section>}
         </div>
       </div>

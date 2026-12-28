@@ -4,6 +4,17 @@ All notable changes to **DevRelay** are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-12-28
+
+### Changed
+- A run started from the app may run commands as well as change files. The tool reviews each command first. "Change files, but run no commands" and read-only remain available for Antigravity, and read-only for Codex.
+- The page of a run lists the commands and files Antigravity used, without raw JSON from Codex.
+
+### Fixed
+- A run in which the tool was refused everything it tried was shown as finished. It now fails, says why and what to choose, and the task can be tried again.
+- Codex could not change any file on Windows, because it asked for an approval nobody could give.
+- Agents are told where the Desktop really is, so files no longer end up in an old folder when OneDrive has moved it.
+
 ## [2.1.2] - 2026-12-28
 
 ### Changed

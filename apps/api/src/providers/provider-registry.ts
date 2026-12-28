@@ -152,6 +152,10 @@ export interface ParsedExecutionLine {
   structured: Record<string, unknown> | null;
   isError?: boolean;
   finalResultSummary?: string;
+  /** What the CLI wanted to do but was not allowed to, such as "command". */
+  denied?: string[];
+  /** The CLI ran a command or changed a file. */
+  worked?: boolean;
 }
 
 export interface BuiltExecutionCommand {
@@ -287,6 +291,21 @@ export function runProcessCapture(
       });
     });
   });
+}
+
+let desktopFolder: Promise<string | null> | undefined;
+
+/** The Desktop the person sees. OneDrive often moves it, and tools then write to an old, unseen folder. */
+export function findDesktopFolder(): Promise<string | null> {
+  desktopFolder ??= (async () => {
+    if (process.platform !== 'win32') return null;
+    const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders';
+    const { stdout } = await runProcessCapture('reg.exe', ['query', key, '/v', 'Desktop'], { timeoutMs: 4000 });
+    const value = /REG_(?:EXPAND_)?SZ\s+(.+)/.exec(stdout)?.[1]?.trim();
+    const folder = value?.replace(/%([^%]+)%/g, (whole, name: string) => process.env[name] ?? whole);
+    return folder && fs.existsSync(folder) ? folder : null;
+  })();
+  return desktopFolder;
 }
 
 async function resolveAntigravityBinary(): Promise<string | null> {
@@ -792,6 +811,7 @@ export class ProviderRegistryService {
       diagnostics: {
         checkedAt: nowIso,
         versionExitCode: versionRes.exitCode,
+        supportsAutoReview: execHelp.includes('--approvals-reviewer'),
         authJsonExists,
         hasOpenAiEnvKey,
         configTomlCorrupted: configCorrosion.corrupted,
@@ -873,10 +893,19 @@ export class ProviderRegistryService {
     const args = ['exec', '--json', '--skip-git-repo-check'];
     if (hasCorruptedCodexConfigToml().corrupted) args.push('--ignore-user-config');
     args.push('--cd', workingDirectory, '--sandbox', readOnly ? 'read-only' : 'workspace-write');
+    // Nobody can answer a question during a run, and on Windows Codex asks before every change.
+    // Its own reviewer answers instead, and the sandbox stays on.
+    if (!readOnly && this.codexHasReviewer()) args.push('--approvals-reviewer', 'auto-review');
     if (permissions.model) args.push('-m', permissions.model);
     // "-" makes Codex read the prompt from standard input, which has no length limit.
     args.push('-');
     return { command: program.command, args: [...program.prefixArgs, ...args], stdin: prompt };
+  }
+
+  /** Versions that were checked and lack the option would refuse to start with it. */
+  private codexHasReviewer(): boolean {
+    const codex = this.getCachedProviders().find((provider) => provider.id === 'openai-codex-cli');
+    return codex?.diagnostics.supportsAutoReview !== false;
   }
 
   /** Asks the CLI for a one-word reply, read-only and in an empty folder. */
@@ -959,31 +988,30 @@ export class ProviderRegistryService {
           if (ev === 'step_update' && parsed.step_update && typeof parsed.step_update === 'object') {
             const step = parsed.step_update as Record<string, unknown>;
             const stepType = String(step.step_type || 'step');
-            const textDelta = typeof step.text_delta === 'string' ? step.text_delta.trim() : '';
-            const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-            const toolNames = toolCalls
-              .map((tc) => (tc && typeof tc === 'object' ? String((tc as Record<string, unknown>).name || '') : ''))
-              .filter(Boolean);
-            const summaryParts = [
-              ...(toolNames.length > 0 ? [`Used ${toolNames.join(', ')}`] : []),
-              ...(textDelta ? [textDelta] : []),
-            ];
+            const info = step.tool_info as { parameters?: Record<string, unknown> } | undefined;
+            const target = Object.values(info?.parameters ?? {}).find((value) => typeof value === 'string' && value.trim());
+            const tool = typeof step.tool_name === 'string' ? step.tool_name.replace(/_/g, ' ') : '';
             return {
               eventType: `agy.step.${stepType}`,
-              // Progress ticks without text or tools carry nothing worth showing.
-              displayLine: summaryParts.join('. '),
+              // One line when a tool starts. The reply arrives here in fragments, and whole in the result.
+              displayLine: tool && step.state === 'ACTIVE' ? `${tool}${target ? `: ${String(target).trim().slice(0, 300)}` : ''}` : '',
               structured: parsed,
             };
           }
           if (ev === 'result' && parsed.result && typeof parsed.result === 'object') {
             const resObj = parsed.result as Record<string, unknown>;
             const responseText = String(resObj.response || '').trim();
-            const status = String(resObj.status || 'DONE');
+            const denied = Array.isArray(resObj.denied_actions)
+              ? resObj.denied_actions.map((item) => String((item as Record<string, unknown> | null)?.action || 'action'))
+              : [];
             return {
               eventType: 'agy.result',
-              displayLine: responseText || `Finished (${status})`,
+              displayLine: responseText || (denied.length > 0 ? `Not allowed: ${denied.join(', ')}` : 'Finished without a reply'),
               structured: parsed,
               finalResultSummary: responseText,
+              denied,
+              // This CLI ends the turn without a reply when something it needs is refused.
+              worked: Boolean(responseText),
             };
           }
         }
@@ -1004,16 +1032,25 @@ export class ProviderRegistryService {
               structured: parsed,
             };
           }
+          if (type === 'item.started' || type === 'item.updated' || type === 'turn.completed') {
+            return { eventType: `codex.${type}`, displayLine: '', structured: parsed };
+          }
           if (type === 'item.completed' && parsed.item && typeof parsed.item === 'object') {
             const item = parsed.item as Record<string, unknown>;
             const itemType = String(item.type || 'item');
             const text = String(item.text || item.message || item.command || '').trim();
+            const isAction = itemType === 'command_execution' || itemType === 'file_change';
+            // A command that ran and failed has an exit code. One that was refused has none.
+            const refused = isAction && (item.status === 'declined' || (item.status === 'failed' && typeof item.exit_code !== 'number'));
             return {
               eventType: `codex.item.${itemType}`,
-              displayLine: text || itemType.replace(/_/g, ' '),
+              // A tool_call only wraps the command that is already listed on its own line.
+              displayLine: itemType === 'tool_call' ? '' : `${refused ? 'Refused: ' : ''}${text || itemType.replace(/_/g, ' ')}`,
               structured: parsed,
               isError: itemType === 'error',
               finalResultSummary: itemType === 'agent_message' ? text : undefined,
+              denied: refused ? [itemType === 'file_change' ? 'file change' : 'command'] : [],
+              worked: isAction && item.status === 'completed',
             };
           }
           if (type === 'turn.failed' || type === 'error') {

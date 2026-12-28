@@ -33,6 +33,13 @@ else {
     console.error('Error: the fake CLI was told to fail');
     process.exit(3);
   }
+  if (prompt.includes('FAKE:denied')) {
+    if (codex) {
+      say({ type: 'item.completed', item: { type: 'command_execution', command: 'write', exit_code: null, status: 'failed' } });
+      say({ type: 'item.completed', item: { type: 'agent_message', text: 'I could not create the file.' } });
+    } else say({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] } });
+    process.exit(0);
+  }
   if (prompt.includes('FAKE:hang')) await new Promise((resolve) => setTimeout(resolve, 60_000));
 
   // The reply is written in two halves that split a multi-byte character.

@@ -94,6 +94,22 @@ describe('Runs', () => {
     expect(body.coordinationIssues).toContainEqual(expect.objectContaining({ type: 'run_failed', taskId }));
   });
 
+  it.each(['google-antigravity-cli', 'openai-codex-cli'])('does not call a run finished when %s was refused everything', async (providerId) => {
+    const taskId = await addTask();
+    const started = await start({ taskId, providerId, customPrompt: 'FAKE:denied' });
+    const { execution } = await finished(started.body.execution.id);
+    expect(execution).toMatchObject({ status: 'failed', exitCode: 0 });
+    expect(execution.errorMessage).toContain('needed to run a command');
+    expect((await task(taskId)).status).toBe('Ready');
+  });
+
+  it('lets Codex review its own commands, because nobody can answer during a run', async () => {
+    const allowed = await start({ providerId: 'openai-codex-cli', permissions: { mode: 'auto' } });
+    expect((await finished(allowed.body.execution.id)).execution.args.join(' ')).toContain('--sandbox workspace-write --approvals-reviewer auto-review');
+    const reading = await start({ providerId: 'openai-codex-cli', permissions: { mode: 'plan' } });
+    expect((await finished(reading.body.execution.id)).execution.args).not.toContain('--approvals-reviewer');
+  });
+
   it('leaves the task status alone after a read-only run', async () => {
     const taskId = await addTask();
     const started = await start({ taskId, agentId, permissions: { mode: 'plan' } });

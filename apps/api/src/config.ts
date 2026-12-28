@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const APP_VERSION = '2.1.2';
+export const APP_VERSION = '2.1.3';
 
 export function getPort(): number {
   return Number(process.env.PORT || 3001);

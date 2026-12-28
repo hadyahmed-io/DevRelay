@@ -54,7 +54,9 @@ function RunForm({ projects, tasks, providers, runtime, preset, onClose }: {
   const [toolId, setToolId] = useState<ProviderId>(providers.find(ready)?.id ?? providers[0]?.id ?? 'google-antigravity-cli');
   const tool = providers.find((provider) => provider.id === (agent?.providerId ?? toolId));
   const project = projects.find((candidate) => candidate.id === projectId);
-  const [mode, setMode] = useState('accept-edits');
+  const [mode, setMode] = useState('auto');
+  // Codex makes its changes by running commands, so it has no mode without them.
+  const shownMode = mode === 'accept-edits' && tool?.id === 'openai-codex-cli' ? 'auto' : mode;
 
   if (usable.length === 0) {
     return <div className="empty"><h2>Add a project first</h2><p>A run needs a project, so DevRelay knows which folder the agent works in. You can add one on the Projects page.</p></div>;
@@ -70,9 +72,9 @@ function RunForm({ projects, tasks, providers, runtime, preset, onClose }: {
           workingDirectory: values.folder || null,
           customPrompt: values.prompt,
           permissions: {
-            mode,
+            mode: shownMode,
             sandbox: values.sandbox === 'on',
-            allowFileEdits: mode !== 'plan',
+            allowFileEdits: shownMode !== 'plan',
             autoClaimFiles: values.claim === 'on',
             timeoutSeconds: Math.round(Number(values.minutes) * 60),
             ...(values.model ? { model: values.model } : {}),
@@ -114,9 +116,10 @@ function RunForm({ projects, tasks, providers, runtime, preset, onClose }: {
       <Field label={taskId ? 'Extra instructions' : 'Instructions'} wide>
         <textarea name="prompt" maxLength={20000} required={!taskId} data-autofocus placeholder={taskId ? 'The task text is sent already. Add anything else the agent should know.' : 'What should the agent do?'} />
       </Field>
-      <Field label="What it may do" wide>
-        <select value={mode} onChange={(event) => setMode(event.target.value)}>
-          <option value="accept-edits">Change files in the project folder</option>
+      <Field label="What it may do" wide hint={shownMode === 'auto' ? 'The tool checks each command before it runs, and refuses those it finds unsafe.' : undefined}>
+        <select value={shownMode} onChange={(event) => setMode(event.target.value)}>
+          <option value="auto">Change files and run commands</option>
+          {tool?.id !== 'openai-codex-cli' && <option value="accept-edits">Change files, but run no commands</option>}
           <option value="plan">Only read and answer, change nothing</option>
         </select>
       </Field>

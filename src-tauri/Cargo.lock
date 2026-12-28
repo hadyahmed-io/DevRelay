@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "devrelay-desktop"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "getrandom 0.3.4",
  "serde_json",

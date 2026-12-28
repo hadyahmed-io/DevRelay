@@ -6,6 +6,7 @@ import readline from 'node:readline';
 import { AppDatabase } from '../db/database';
 import {
   buildChildEnv,
+  findDesktopFolder,
   isReadOnlyRun,
   killProcessTree,
   ProviderRegistryService,
@@ -607,6 +608,7 @@ export class LocalAgentRunner {
     taskId?: string | null;
     agentId?: string | null;
     workingDirectory: string;
+    desktopFolder?: string | null;
     customPrompt?: string;
     claimedFilesByAgent: string[];
     deniedLockedFiles: Array<{ filePath: string; ownerAgentName: string }>;
@@ -644,6 +646,7 @@ export class LocalAgentRunner {
 
     sections.push(`# DevRelay Multi-Agent Task Execution Context`);
     sections.push(`Workspace Directory: ${options.workingDirectory}`);
+    if (options.desktopFolder) sections.push(`The user's Desktop folder: ${options.desktopFolder}`);
     if (project) {
       sections.push(`Project: ${project.name}${project.description ? ` — ${project.description}` : ''}`);
     }
@@ -717,7 +720,7 @@ export class LocalAgentRunner {
     }
 
     sections.push(
-      `\n## Execution Guidelines\nPerform the requested development work directly inside the workspace directory (${options.workingDirectory}). Respect all file claims held by other agents and provide a clear summary of completed changes and files modified when finished.`
+      `\n## Execution Guidelines\nWork inside the workspace directory (${options.workingDirectory}) unless the task names another place. Nobody can answer questions during this run, so finish the task, or say plainly what you could not do. Respect all file claims held by other agents and provide a clear summary of completed changes and files modified when finished.`
     );
 
     return sections.join('\n');
@@ -737,6 +740,7 @@ export class LocalAgentRunner {
     }
   ): Promise<ExecutionDTO> {
     const executable = await this.providerRegistry.requireExecutable(input.providerId);
+    const desktopFolder = await findDesktopFolder();
 
     // Nothing below awaits until the run is recorded, so two requests cannot both pass these checks.
     const { project, task, folder } = this.checkCanStart(workspaceId, input);
@@ -798,7 +802,7 @@ export class LocalAgentRunner {
 
     let before: FolderSnapshot | null = null;
     let settled = false;
-    const output = { stdout: '', stderr: '', reply: '', lastError: '' };
+    const output = { stdout: '', stderr: '', reply: '', lastError: '', denied: new Set<string>(), worked: false };
 
     const finish = async (exitCode: number | null, launchError?: string): Promise<void> => {
       if (settled) return;
@@ -806,7 +810,10 @@ export class LocalAgentRunner {
       clearTimeout(timer);
       try {
         const filesModified = before && !readOnly ? diffSnapshots(before, await snapshotFolder(folder)) : [];
-        const status: ExecutionStatus = run.stopReason ?? (launchError || exitCode !== 0 ? 'failed' : 'completed');
+        // These CLIs report success even when they were refused everything they tried.
+        const refused = !readOnly && output.denied.size > 0 && !output.worked && filesModified.length === 0;
+        const status: ExecutionStatus =
+          run.stopReason ?? (launchError || exitCode !== 0 || refused ? 'failed' : 'completed');
         const errorMessage =
           status === 'completed'
             ? null
@@ -814,7 +821,7 @@ export class LocalAgentRunner {
               ? 'Stopped before it finished.'
               : status === 'timed_out'
                 ? `Stopped after the time limit of ${input.permissions.timeoutSeconds} seconds.`
-                : launchError || output.lastError || lastLine(output.stderr) || `The CLI exited with code ${exitCode}.`;
+                : launchError || (exitCode === 0 && refused ? refusedMessage(output.denied, input.permissions.mode) : '') || output.lastError || lastLine(output.stderr) || `The CLI exited with code ${exitCode}.`;
         const summary =
           output.reply || (status === 'completed' ? lastLine(output.stdout) || 'Finished without a summary.' : errorMessage!);
 
@@ -935,6 +942,7 @@ export class LocalAgentRunner {
         taskId: task?.id,
         agentId: input.agentId,
         workingDirectory: folder,
+        desktopFolder,
         customPrompt: input.customPrompt,
         claimedFilesByAgent: claimed,
         deniedLockedFiles: denied,
@@ -991,6 +999,8 @@ export class LocalAgentRunner {
       const handleLine = (stream: 'stdout' | 'stderr', raw: string): void => {
         const parsed = this.providerRegistry.parseOutputLine(input.providerId, stream, raw);
         if (parsed.finalResultSummary) output.reply = parsed.finalResultSummary;
+        parsed.denied?.forEach((action) => output.denied.add(action));
+        if (parsed.worked) output.worked = true;
         if (!parsed.displayLine) return;
         if (parsed.isError) output.lastError = parsed.displayLine;
         output[stream] = `${output[stream]}${parsed.displayLine}\n`.slice(-MAX_LOG_CHARS);
@@ -1181,6 +1191,15 @@ const RUN_OUTCOME: Partial<Record<ExecutionStatus, string>> = {
   cancelled: 'stopped',
   timed_out: 'ran out of time',
 };
+
+function refusedMessage(denied: Set<string>, mode: ExecutionPermissions['mode']): string {
+  const what = [...denied].map((action) => (action === 'command' ? 'run a command' : `use "${action}"`)).join(' and ');
+  const next =
+    mode === 'auto'
+      ? 'The tool decided this was not safe. Reword the task, or do that step yourself.'
+      : 'Run it again and choose "Change files and run commands".';
+  return `Nothing was done: the agent needed to ${what}, which this run did not allow. ${next}`;
+}
 
 function lastLine(text: string): string {
   return text.trim().split(/\r?\n/).pop() ?? '';
