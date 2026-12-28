@@ -6,6 +6,18 @@ It is not a coding agent itself. It starts the tools you already have, Google An
 
 It runs on your own computer: a Windows app (Tauri 2) around a local Node server with an SQLite database. It also works in a browser from source.
 
+## Screenshots
+
+Taken with the sample workspace.
+
+| Overview | Tasks |
+| :---: | :---: |
+| ![Overview](docs/screenshots/overview.png) | ![Tasks](docs/screenshots/tasks.png) |
+
+| A task | Messages |
+| :---: | :---: |
+| ![A task](docs/screenshots/task.png) | ![Messages](docs/screenshots/messages.png) |
+
 ## What it does
 
 | Page | Use it to |
